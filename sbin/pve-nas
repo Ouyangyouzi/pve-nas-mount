@@ -9,6 +9,7 @@ use warnings;
 
 use JSON ();
 use PVE::NasMount;
+use PVE::NasMount::LXC;
 
 my $cmd = shift(@ARGV) // 'help';
 my @args = @ARGV;
@@ -31,6 +32,9 @@ Usage:
   pve-nas apply                            re-render fstab and credentials from the config
   pve-nas reconcile                        run one automatic retry pass
   pve-nas test <type> <server> [opts]      test connectivity, opts: export=... share=... username=... password=...
+  pve-nas lxc list <vmid>                  list container mount points
+  pve-nas lxc add <vmid> [id=..|source=..] [target=..] [mp=mpN] [ro=1] [backup=0|1]
+  pve-nas lxc del <vmid> <mpN>             remove a container mount point
 
 Examples:
   pve-nas set nas '{"type":"nfs","server":"11.11.11.9","export":"/export/nas-nfs","target":"/mnt/nas"}'
@@ -123,6 +127,31 @@ if ($cmd eq 'list') {
     }
     print_json($res);
     exit($res->{ok} ? 0 : 1);
+} elsif ($cmd eq 'lxc') {
+    my $sub = shift(@args) // '';
+    if ($sub eq 'list') {
+        my ($vmid) = @args;
+        die "usage: pve-nas lxc list <vmid>\n" if !defined($vmid);
+        print_json(PVE::NasMount::LXC::list_mountpoints($vmid));
+    } elsif ($sub eq 'add') {
+        my ($vmid, @opts) = @args;
+        die "usage: pve-nas lxc add <vmid> [id=<mount>] [source=/host/path] [target=/ct/path] [mp=mpN] [ro=1] [backup=0|1]\n"
+            if !defined($vmid);
+        my %p;
+        for my $o (@opts) {
+            my ($k, $v) = split(/=/, $o, 2);
+            die "invalid option '$o' (expected key=value)\n" if !defined($k) || !defined($v);
+            $p{$k} = $v;
+        }
+        print_json(PVE::NasMount::LXC::set_mountpoint($vmid, \%p));
+    } elsif ($sub eq 'del') {
+        my ($vmid, $mp) = @args;
+        die "usage: pve-nas lxc del <vmid> <mpN>\n" if !defined($vmid) || !defined($mp);
+        print_json(PVE::NasMount::LXC::delete_mountpoint($vmid, $mp));
+    } else {
+        usage();
+        exit(1);
+    }
 } else {
     usage();
     exit($cmd eq 'help' || $cmd eq '--help' ? 0 : 1);

@@ -19,6 +19,8 @@ use JSON ();
 
 use PVE::Tools;
 use PVE::NasMount;
+use PVE::NasMount::LXC;
+use PVE::LXC::Config;
 
 my $FSTAB = '/etc/fstab';
 my $CFG   = '/etc/pve/priv/nas-mounts.json';
@@ -364,5 +366,121 @@ unlike($PVE::Tools::FILES{$FSTAB}, qr{/mnt/doc cifs}, 'type switch: fstab entry 
 
 PVE::NasMount::unmount_mount('smb-doc');
 PVE::NasMount::delete_mount('smb-doc');
+
+# ===========================================================================
+# M2: LXC bind mount points
+# ===========================================================================
+
+{
+    no warnings 'redefine';
+    *PVE::NasMount::LXC::source_exists = sub { return 1 };
+    *PVE::NasMount::LXC::make_path = sub { return 1 };
+    *PVE::NasMount::LXC::remove_file   = sub {
+        my ($f) = @_;
+        delete $PVE::Tools::FILES{$f};
+        return 1;
+    };
+}
+
+$PVE::LXC::Config::CONFIGS{106} = {
+    hostname => 'Docker',
+    rootfs   => 'local-lvm:vm-106-disk-1,size=40G',
+    mp0      => '/mnt/data,mp=/mnt/data',
+    mp1      => '/mnt/nvr,mp=/mnt/nvr',
+    dev0     => '/dev/dri/card1,mode=0777',
+};
+
+my $DROPIN = '/etc/systemd/system/pve-container@106.service.d/nas-mounts.conf';
+
+my $lm = PVE::NasMount::LXC::list_mountpoints(106);
+is($lm->{vmid}, 106, 'lxc list: vmid');
+is($lm->{status}, 'running', 'lxc list: container status');
+is(scalar(@{ $lm->{mountpoints} }), 2, 'lxc list: only mpN entries listed (dev0 ignored)');
+my ($m0, $m1) = @{ $lm->{mountpoints} };
+is($m0->{mp}, 'mp0', 'lxc list: mp key');
+is($m0->{source}, '/mnt/data', 'lxc list: source parsed');
+is($m0->{target}, '/mnt/data', 'lxc list: target parsed');
+is($m0->{type}, 'bind', 'lxc list: bind type');
+is($m0->{managed}, 1, 'lxc list: managed mount recognised');
+is($m0->{managed_id}, 'nas', 'lxc list: managed id matched');
+is($m0->{source_mounted}, 1, 'lxc list: source reported mounted');
+is($m1->{managed}, 0, 'lxc list: foreign bind not managed');
+is($m1->{source_mounted}, 0, 'lxc list: foreign bind not mounted');
+
+# add from managed id with automatic mp number
+my $ar = PVE::NasMount::LXC::set_mountpoint(106, { id => 'nas', target => '/data' });
+is($ar->{mp}, 'mp2', 'lxc add: auto picks lowest free mp');
+is($ar->{source}, '/mnt/data', 'lxc add: source taken from managed mount');
+is($ar->{target}, '/data', 'lxc add: container path');
+is($ar->{created}, 1, 'lxc add: created flag');
+is($ar->{restart_required}, 1, 'lxc add: running container must be restarted');
+is($ar->{dropin_changed}, 1, 'lxc add: drop-in changed');
+is($PVE::LXC::Config::CONFIGS{106}{mp2}, '/mnt/data,mp=/data', 'lxc add: mp2 string written');
+like(
+    $PVE::Tools::FILES{$DROPIN} // '',
+    qr{^\[Unit\]\nRequiresMountsFor=/mnt/data\n$},
+    'lxc add: RequiresMountsFor drop-in written',
+);
+
+# duplicate bind rejected
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { id => 'nas' }); }, 'lxc add: duplicate bind rejected');
+like($@, qr{已经以 mp0 挂载}, 'lxc add: duplicate error names the existing mp');
+
+# manual source, explicit mp, read-only
+my $br = PVE::NasMount::LXC::set_mountpoint(
+    106,
+    { source => '/mnt/data/sub', target => '/sub', mp => 'mp5', ro => 1 },
+);
+is($br->{mp}, 'mp5', 'lxc add manual: explicit mp kept');
+is($PVE::LXC::Config::CONFIGS{106}{mp5}, '/mnt/data/sub,mp=/sub,ro=1', 'lxc add manual: ro=1 written');
+ok(defined $br->{warning}, 'lxc add manual: warning for source that is not a mount point');
+like(
+    $PVE::Tools::FILES{$DROPIN} // '',
+    qr{RequiresMountsFor=/mnt/data /mnt/data/sub},
+    'lxc add manual: drop-in lists both host paths',
+);
+
+# replace an existing mp
+my $ur = PVE::NasMount::LXC::set_mountpoint(106, { mp => 'mp2', id => 'nas', target => '/data2', ro => 1 });
+is($ur->{created}, 0, 'lxc edit: not created');
+is($ur->{replaced}, 1, 'lxc edit: replaced flag');
+is($PVE::LXC::Config::CONFIGS{106}{mp2}, '/mnt/data,mp=/data2,ro=1', 'lxc edit: value updated');
+
+# volume mount points are listed but never treated as bind
+$PVE::LXC::Config::CONFIGS{106}{mp9} = 'local-lvm:vm-106-disk-2,mp=/srv,size=8G';
+$lm = PVE::NasMount::LXC::list_mountpoints(106);
+my ($m9) = grep { $_->{mp} eq 'mp9' } @{ $lm->{mountpoints} };
+is($m9->{type}, 'volume', 'lxc list: volume type');
+is($m9->{target}, '/srv', 'lxc list: volume target');
+is($m9->{managed}, 0, 'lxc list: volume never managed');
+is($m9->{source}, 'local-lvm:vm-106-disk-2', 'lxc list: volume source');
+delete $PVE::LXC::Config::CONFIGS{106}{mp9};
+
+# delete one mount point
+my $dr = PVE::NasMount::LXC::delete_mountpoint(106, 'mp5');
+is($dr->{deleted}, 1, 'lxc del: deleted');
+is($dr->{restart_required}, 1, 'lxc del: restart required on running container');
+ok(!exists $PVE::LXC::Config::CONFIGS{106}{mp5}, 'lxc del: key removed from config');
+unlike($PVE::Tools::FILES{$DROPIN} // '', qr{/mnt/data/sub}, 'lxc del: drop-in updated');
+
+# deleting the last managed bind removes the drop-in entirely
+PVE::NasMount::LXC::delete_mountpoint(106, 'mp0');
+PVE::NasMount::LXC::delete_mountpoint(106, 'mp2');
+ok(!exists $PVE::Tools::FILES{$DROPIN}, 'lxc del: drop-in removed when no managed bind is left');
+
+# validation
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, {}); }, 'lxc add: source or id required');
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { source => '/mnt/data', target => 'rel' }); },
+    'lxc add: relative container path rejected');
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { source => 'relative/path' }); },
+    'lxc add: relative source rejected');
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { source => '/mnt/data', mp => 'mp999' }); },
+    'lxc add: out of range mp rejected');
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { id => 'nosuch' }); },
+    'lxc add: unknown managed id rejected');
+ok(!eval { PVE::NasMount::LXC::delete_mountpoint(106, 'mp7'); }, 'lxc del: missing mp rejected');
+ok(!eval { PVE::NasMount::LXC::list_mountpoints(999); }, 'lxc list: unknown container rejected');
+ok(!eval { PVE::NasMount::LXC::set_mountpoint(50, { source => '/mnt/data' }); }, 'lxc add: invalid vmid rejected');
+
 
 done_testing();

@@ -13,10 +13,12 @@ use warnings;
 use PVE::JSONSchema qw(get_standard_option);
 use PVE::RESTHandler;
 use PVE::NasMount;
+use PVE::NasMount::LXC;
 
 use base qw(PVE::RESTHandler);
 
 my $node_option = get_standard_option('pve-node');
+my $vmid_option = get_standard_option('pve-vmid');
 
 my $READ_PERM  = { check => ['perm', '/nodes/{node}', ['Sys.Audit', 'Sys.Modify']] };
 my $WRITE_PERM = { check => ['perm', '/nodes/{node}', ['Sys.Modify']] };
@@ -306,6 +308,80 @@ __PACKAGE__->register_method({
         my ($param) = @_;
         my $log = PVE::NasMount::reconcile();
         return { log => $log };
+    },
+});
+
+__PACKAGE__->register_method({
+    name        => 'lxc_mountpoints',
+    path        => '{node}/lxc/{vmid}/mountpoints',
+    method      => 'GET',
+    description => "List mount points of a container, marking those backed by a managed NAS mount.",
+    permissions => $READ_PERM,
+    parameters  => {
+        additionalProperties => 0,
+        properties           => { node => $node_option, vmid => $vmid_option },
+    },
+    returns => { type => 'object' },
+    code    => sub {
+        my ($param) = @_;
+        return PVE::NasMount::LXC::list_mountpoints($param->{vmid});
+    },
+});
+
+__PACKAGE__->register_method({
+    name        => 'lxc_add_mountpoint',
+    path        => '{node}/lxc/{vmid}/mountpoints',
+    method      => 'POST',
+    description => "Add or replace a bind mount point (mpN) that maps a host path (or managed NAS mount) into a container.",
+    permissions => $WRITE_PERM,
+    parameters  => {
+        additionalProperties => 0,
+        properties           => {
+            node   => $node_option,
+            vmid   => $vmid_option,
+            mp     => { type => 'string', pattern => 'mp\d{1,3}', optional => 1 },
+            id     => $id_prop,
+            source => { type => 'string', optional => 1 },
+            target => { type => 'string', optional => 1 },
+            ro     => { type => 'boolean', optional => 1 },
+            backup => { type => 'boolean', optional => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code    => sub {
+        my ($param) = @_;
+        return PVE::NasMount::LXC::set_mountpoint(
+            $param->{vmid},
+            {
+                mp     => $param->{mp},
+                id     => $param->{id},
+                source => $param->{source},
+                target => $param->{target},
+                ro     => $param->{ro},
+                backup => $param->{backup},
+            },
+        );
+    },
+});
+
+__PACKAGE__->register_method({
+    name        => 'lxc_delete_mountpoint',
+    path        => '{node}/lxc/{vmid}/mountpoints/{mp}',
+    method      => 'DELETE',
+    description => "Remove a mount point (mpN) from a container.",
+    permissions => $WRITE_PERM,
+    parameters  => {
+        additionalProperties => 0,
+        properties           => {
+            node => $node_option,
+            vmid => $vmid_option,
+            mp   => { type => 'string', pattern => 'mp\d{1,3}' },
+        },
+    },
+    returns => { type => 'object' },
+    code    => sub {
+        my ($param) = @_;
+        return PVE::NasMount::LXC::delete_mountpoint($param->{vmid}, $param->{mp});
     },
 });
 

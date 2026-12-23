@@ -2,7 +2,7 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1（后端 + CLI + API）代码已完成并通过 83 项本地单元测试**，尚未在实际 PVE 主机上部署验证；M2（LXC 挂载点 API）、M3（前端 JS + 注入）、M4（打包 / 一键安装）待做。
+> 状态：**M1（后端 + CLI + API）与 M2（LXC 挂载点 API）代码已完成，通过 129 项本地单元测试**，尚未在实际 PVE 主机上部署验证；M3（前端 JS + 注入）、M4（打包 / 一键安装）待做。
 
 ## 功能
 
@@ -12,6 +12,8 @@ Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `m
 - 挂载规则可选：快速失败（`soft,timeo=15,retrans=2`）/ 稳定（`hard`）/ 自动按需（`x-systemd.automount`），`_netdev`、`nofail` 独立开关
 - **自动重试**：挂载失败的条目由 systemd timer 按配置的间隔、次数重试（指数退避），可在界面上调整
 - 删除 / 卸载保护：被容器 `mpN` 引用的挂载目录不允许卸载或删除，并列出是哪个容器
+- **LXC 绑定挂载点**：`mpN` 增删改，可下拉选已管理的 NAS 挂载或手填主机路径；自动占用最小空编号；正在运行的容器改完提示需重启
+- 自动为绑定了 NAS 路径的容器生成 `pve-container@<vmid>.service.d/nas-mounts.conf`（`RequiresMountsFor=`），保证容器在 NFS/SMB 挂载之后才启动；没有引用时自动清理
 - `/etc/fstab` 只修改插件自己的托管块（`# >>> pve-nas-plugin: <id> >>> ... # <<< pve-nas-plugin`），你手写的条目一个字节都不动
 - 每次修改 fstab 前备份到 `/var/backups/pve-nas/`，并先通过 `findmnt --verify` 校验，失败自动回滚
 
@@ -46,6 +48,7 @@ PVE::NasMount（核心库）
 ```
 backend/PVE/NasMount.pm              核心库
 backend/PVE/API2/NasMount.pm         REST API
+backend/PVE/NasMount/LXC.pm          LXC 挂载点（mpN）与容器启动依赖
 backend/bootstrap/PVE/API2.pm        安装到 perl sitelib 的引导文件（不改原版 API2.pm）
 sbin/pve-nas                         命令行工具
 patch/pve-nas-patch                  幂等安装 / 重打补丁脚本
@@ -69,6 +72,9 @@ t/unit-test.pl                       离线单元测试（83 项，无需 PVE �
 | POST | `/discover` | 列出 NFS 导出或 SMB 共享 |
 | POST | `/test` | 连通性 / 凭据测试，不落盘；带 `id` 时可复用已存密码 |
 | POST | `/reconcile` | 立即执行一轮重试 |
+| GET | `/lxc/{vmid}/mountpoints` | 列出容器挂载点，标注哪些来自插件管理的挂载、源是否已挂载 |
+| POST | `/lxc/{vmid}/mountpoints` | 新增或替换 `mpN`：`id`（插件挂载点）或 `source`（主机路径）+ `target`（容器内路径）+ 可选 `mp`、`ro`、`backup` |
+| DELETE | `/lxc/{vmid}/mountpoints/{mp}` | 删除容器挂载点 |
 
 新建 NFS 示例：
 
@@ -92,6 +98,9 @@ pve-nas mount <id> | unmount <id>
 pve-nas apply                  # 按配置重写 fstab 与凭据文件
 pve-nas reconcile              # 跑一轮自动重试（timer 调用的就是它）
 pve-nas test nfs 11.11.11.9 export=/export/nas-nfs
+pve-nas lxc list 106
+pve-nas lxc add 106 id=nas target=/mnt/nas
+pve-nas lxc del 106 mp2
 ```
 
 ## 挂载规则（重试）
@@ -110,7 +119,7 @@ pve-nas test nfs 11.11.11.9 export=/export/nas-nfs
 perl t/unit-test.pl
 ```
 
-用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护等 83 项断言。无需 PVE 主机。
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 129 项断言。无需 PVE 主机。
 
 ## 许可证
 

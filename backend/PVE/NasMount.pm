@@ -543,17 +543,40 @@ sub target_usage {
 }
 
 # containers referencing a host path as bind mount
+# all LXC config files: /etc/pve/lxc/<vmid>.conf and /etc/pve/nodes/<node>/lxc/<vmid>.conf
+sub lxc_config_files {
+    my @res;
+    my @dirs = ($LXC_DIR);
+    if (opendir(my $ndh, '/etc/pve/nodes')) {
+        for my $node (sort readdir($ndh)) {
+            next if $node =~ /^\./;
+            push @dirs, "/etc/pve/nodes/$node/lxc";
+        }
+        closedir($ndh);
+    }
+
+    my %seen;
+    for my $dir (@dirs) {
+        next if !-d $dir;
+        opendir(my $dh, $dir) or next;
+        for my $file (sort readdir($dh)) {
+            next if $file !~ /^(\d+)\.conf$/;
+            my $vmid = int($1);
+            next if $seen{$vmid}++;
+            push @res, [ $vmid, "$dir/$file" ];
+        }
+        closedir($dh);
+    }
+    return \@res;
+}
+
 sub lxc_references {
     my ($target) = @_;
 
     my @res;
-    return \@res if !-d $LXC_DIR;
-    opendir(my $dh, $LXC_DIR) or return \@res;
-
-    for my $file (sort readdir($dh)) {
-        next if $file !~ /^(\d+)\.conf$/;
-        my $vmid = int($1);
-        my $data = eval { PVE::Tools::file_get_contents("$LXC_DIR/$file") };
+    for my $entry (@{ lxc_config_files() }) {
+        my ($vmid, $path) = @$entry;
+        my $data = eval { PVE::Tools::file_get_contents($path) };
         next if !defined($data);
 
         for my $line (split(/\n/, $data)) {
@@ -570,8 +593,17 @@ sub lxc_references {
             push @res, { vmid => $vmid, mp => $mp, source => $src, status => $status };
         }
     }
-    closedir($dh);
     return \@res;
+}
+
+# refresh the systemd drop-ins of containers after mount definitions changed
+sub refresh_lxc_dependencies {
+    my $ok = eval {
+        require PVE::NasMount::LXC;
+        PVE::NasMount::LXC::update_all_dependencies();
+        1;
+    };
+    return $ok ? 1 : 0;
 }
 
 # ---------------------------------------------------------------------------
@@ -906,6 +938,7 @@ sub update_mount {
     save_config($new_cfg);
 
     clear_mount_state($id);
+    refresh_lxc_dependencies();
 
     my $result = {
         id      => $id,
@@ -987,6 +1020,7 @@ sub delete_mount {
     }
     save_config($new_cfg);
     clear_mount_state($id);
+    refresh_lxc_dependencies();
 
     return { id => $id, deleted => 1 };
 }

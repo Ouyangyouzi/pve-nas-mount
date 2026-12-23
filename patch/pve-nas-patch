@@ -92,7 +92,7 @@ info("using perl sitelib: $SITELIB");
 my $srcroot = $ENV{PVE_NAS_SRC} // (dirname(__FILE__) . '/..');
 
 # 1. backend modules (plain new files, never touched by pve-manager)
-for my $mod (qw(NasMount.pm API2/NasMount.pm)) {
+for my $mod (qw(NasMount.pm NasMount/LXC.pm API2/NasMount.pm)) {
     my $src = "$srcroot/backend/PVE/$mod";
     my $dst = "$PERL_VENDOR/$mod";
     my ($ok, $out) = perl_syntax_ok($src);
