@@ -52,6 +52,11 @@ my $mount_props = {
     retry_enabled  => { type => 'boolean', optional => 1 },
     retry_interval => { type => 'integer', minimum => 5, maximum => 3600, optional => 1 },
     retry_max      => { type => 'integer', minimum => 0, maximum => 1000, optional => 1 },
+
+    pve_storage     => { type => 'boolean', optional => 1 },
+    storage_id      => { type => 'string', optional => 1 },
+    storage_content => { type => 'string', optional => 1 },
+    storage_shared  => { type => 'boolean', optional => 1 },
 };
 
 my $create_props = {
@@ -62,6 +67,7 @@ my $create_props = {
 my @mount_param_keys = qw(
     type server export share target options comment enabled netdev nofail automount
     username password domain retry_enabled retry_interval retry_max
+    pve_storage storage_id storage_content storage_shared
 );
 
 sub extract_mount_params {

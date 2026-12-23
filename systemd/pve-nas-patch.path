@@ -1,9 +1,11 @@
 [Unit]
-Description=pve-nas-mount: re-apply plugin files when pve-manager replaces them
+Description=pve-nas-mount: re-apply plugin files when pve-manager or perl replaces them
 
 [Path]
 PathChanged=/usr/share/pve-manager/index.html.tpl
 PathChanged=/usr/share/pve-manager/js/pvemanagerlib.js
+PathChanged=/usr/share/perl5/PVE/API2.pm
+PathChanged=/usr/bin/perl
 
 [Install]
 WantedBy=paths.target

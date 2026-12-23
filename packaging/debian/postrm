@@ -1,0 +1,24 @@
+#!/bin/sh
+# pve-nas-mount postrm: clean up files that are not tracked by dpkg (sitelib
+# bootstrap with a versioned perl path, legacy source copy).
+# Mount definitions (/etc/pve/priv/nas-mounts.json), SMB credentials
+# (/etc/nas-credentials) and managed /etc/fstab blocks are intentionally kept.
+set -e
+
+case "$1" in
+    remove|purge)
+        rm -rf /usr/lib/pve-nas-mount /usr/local/lib/pve-nas /run/pve-nas
+        for f in /usr/local/share/perl/*/PVE/API2.pm; do
+            [ -f "$f" ] || continue
+            if grep -q "pve-nas-mount" "$f" 2>/dev/null; then
+                rm -f "$f"
+            fi
+        done
+        ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

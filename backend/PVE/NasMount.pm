@@ -19,6 +19,7 @@ use POSIX qw(strftime);
 use Time::HiRes ();
 
 use PVE::Tools;
+use PVE::NasMount::PVEStorage;
 
 # ---------------------------------------------------------------------------
 # constants
@@ -350,6 +351,22 @@ sub normalize_mount {
         $comment =~ s/[\r\n]+/ /g;
         $comment =~ s/^\s+|\s+$//g;
         $n{comment} = $comment if length($comment);
+    }
+
+    # optional registration as PVE "dir" storage in /etc/pve/storage.cfg
+    my $ps_on = $cand->{pve_storage};
+    $ps_on = $old->{pve_storage} if !defined($ps_on);
+    $n{pve_storage} = $ps_on ? 1 : 0;
+    if ($n{pve_storage}) {
+        my $sid = defined($cand->{storage_id}) ? $cand->{storage_id} : $old->{storage_id};
+        $sid = $id if !defined($sid) || !length($sid);
+        $n{storage_id} = PVE::NasMount::PVEStorage::check_storage_id($sid);
+        my $sc =
+            defined($cand->{storage_content}) ? $cand->{storage_content} : $old->{storage_content};
+        $n{storage_content} = PVE::NasMount::PVEStorage::check_content($sc);
+        my $sh =
+            defined($cand->{storage_shared}) ? $cand->{storage_shared} : $old->{storage_shared};
+        $n{storage_shared} = $sh ? 1 : 0;
     }
 
     return \%n;
@@ -871,6 +888,10 @@ sub list_mounts {
         $item{id} = $id;
         $item{has_password} = (defined($def->{password}) && length($def->{password})) ? 1 : 0;
         $item{source_expected} = source_string($def);
+        if ($item{pve_storage}) {
+            $item{storage_id} =
+                eval { PVE::NasMount::PVEStorage::storage_id_for($id, $def) } // $id;
+        }
 
         my $cur = $mounted->{ $def->{target} };
         if ($cur) {
@@ -917,11 +938,11 @@ sub update_mount {
     } else {
         $cand{type} = 'nfs';
     }
-    for my $k (qw(type server export share target options comment)) {
+    for my $k (qw(type server export share target options comment storage_id storage_content)) {
         next if !exists($params->{$k});
         if (defined($params->{$k})) { $cand{$k} = $params->{$k}; } else { delete $cand{$k}; }
     }
-    for my $k (qw(enabled netdev nofail automount)) {
+    for my $k (qw(enabled netdev nofail automount pve_storage storage_shared)) {
         $cand{$k} = $params->{$k} ? 1 : 0 if exists($params->{$k});
     }
     for my $k (qw(username domain)) {
@@ -1000,6 +1021,17 @@ sub update_mount {
         mounted => 0,
     };
 
+    # keep /etc/pve/storage.cfg in sync (optional "register as PVE storage")
+    my $sres = eval { PVE::NasMount::PVEStorage::sync($old, $def, $id) };
+    if ($@) {
+        my $e = $@;
+        $e =~ s/\s+$//;
+        $result->{warning} = $e;
+    } elsif ($sres) {
+        $result->{storage_id} = $sres->{storage} if $sres->{storage};
+        $result->{warning} = $sres->{warning} if $sres->{warning};
+    }
+
     # if the target currently carries a different source (server / export / share
     # changed), free it first so the new definition can be mounted
     my $warn;
@@ -1018,13 +1050,15 @@ sub update_mount {
 
     if ($def->{enabled}) {
         if (defined $warn) {
-            $result->{warning} = $warn;
+            $result->{warning} =
+                defined($result->{warning}) ? "$result->{warning}; $warn" : $warn;
         } else {
             my $mres = eval { mount_mount($id, $new_cfg) };
             if ($@) {
                 my $e = $@;
                 $e =~ s/\s+$//;
-                $result->{warning} = $e;
+                $result->{warning} =
+                    defined($result->{warning}) ? "$result->{warning}; $e" : $e;
             } else {
                 $result->{mounted} = 1;
             }
@@ -1052,6 +1086,17 @@ sub delete_mount {
         die "挂载目录 $def->{target} 仍被容器引用: $list，请先移除这些挂载点\n";
     }
 
+    # remove the PVE storage entry that was created for this mount
+    my $sres;
+    if ($def->{pve_storage}) {
+        my $ok = eval { $sres = PVE::NasMount::PVEStorage::sync($def, undef, $id); 1 };
+        if (!$ok) {
+            my $e = $@;
+            $e =~ s/\s+$//;
+            die "删除关联的 PVE 存储失败: $e\n";
+        }
+    }
+
     my $new_cfg = {
         version => $old_cfg->{version} // 1,
         mounts  => { %{ $old_cfg->{mounts} } },
@@ -1075,7 +1120,12 @@ sub delete_mount {
     clear_mount_state($id);
     refresh_lxc_dependencies();
 
-    return { id => $id, deleted => 1 };
+    my $res = { id => $id, deleted => 1 };
+    if ($sres) {
+        $res->{storage_id} = $sres->{removed} if $sres->{removed};
+        $res->{warning} = $sres->{warning} if $sres->{warning};
+    }
+    return $res;
 }
 
 # ---------------------------------------------------------------------------

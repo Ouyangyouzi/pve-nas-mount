@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq perl libjson-perl
+      - name: shell syntax check
+        run: |
+          bash -n install.sh
+          bash -n packaging/build-deb.sh
+          for s in postinst prerm postrm; do sh -n "packaging/debian/$s"; done
+      - name: unit tests
+        run: perl t/unit-test.pl
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build .deb
+        run: bash packaging/build-deb.sh
+      - name: verify package metadata and contents
+        run: |
+          deb=$(ls dist/pve-nas-mount_*_all.deb)
+          echo "package: $deb"
+          dpkg-deb -I "$deb" | sed -n '1,25p'
+          dpkg-deb -c "$deb" | awk '{print $6}' | sort
+          ( cd dist && sha256sum -c SHA256SUMS )
+          for f in usr/sbin/pve-nas usr/sbin/pve-nas-patch \
+                   usr/share/perl5/PVE/NasMount.pm \
+                   usr/share/perl5/PVE/NasMount/LXC.pm \
+                   usr/share/perl5/PVE/NasMount/PVEStorage.pm \
+                   usr/share/perl5/PVE/API2/NasMount.pm \
+                   usr/share/pve-manager/js/pve-nas.js \
+                   usr/lib/pve-nas-mount/backend/bootstrap/PVE/API2.pm \
+                   usr/lib/systemd/system/pve-nas-reconcile.timer \
+                   usr/lib/systemd/system/pve-nas-patch.path \
+                   DEBIAN/triggers DEBIAN/postinst DEBIAN/prerm DEBIAN/postrm; do
+            dpkg-deb -c "$deb" | awk '{print $6}' | sed 's|^\./||' | grep -qx "$f" \
+              || { echo "missing in deb: $f"; exit 1; }
+          done
+      - name: upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pve-nas-mount-deb
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pve-nas-mount-deb
+          path: dist
+      - name: check tag matches VERSION
+        run: |
+          ver="$(tr -d ' \t\r\n' < VERSION)"
+          if [ "v$ver" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match VERSION v$ver" >&2
+            exit 1
+          fi
+          ls -l dist
+      - name: create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.deb dist/SHA256SUMS \
+            --title "pve-nas-mount ${GITHUB_REF_NAME}" \
+            --generate-notes

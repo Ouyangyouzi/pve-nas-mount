@@ -1,0 +1,4 @@
+interest-noawait /usr/share/pve-manager/index.html.tpl
+interest-noawait /usr/share/pve-manager/js/pvemanagerlib.js
+interest-noawait /usr/share/perl5/PVE/API2.pm
+interest-noawait /usr/bin/perl

@@ -1,0 +1,14 @@
+#!/bin/sh
+# pve-nas-mount prerm: remove the sitelib bootstrap and the index.html.tpl
+# script tag before the package files are deleted. Skipped on upgrades.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -x /usr/sbin/pve-nas-patch ]; then
+            /usr/sbin/pve-nas-patch --unpatch --quiet || true
+        fi
+        ;;
+esac
+
+exit 0

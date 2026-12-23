@@ -12,6 +12,7 @@
 #
 # Usage:
 #   pve-nas-patch [--no-restart] [--quiet]
+#   pve-nas-patch --repair [--no-restart] [--quiet]
 #   pve-nas-patch --unpatch [--quiet]
 #
 # This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
@@ -42,11 +43,13 @@ my $BOOTSTRAP_DST;
 my $quiet = 0;
 my $no_restart = 0;
 my $unpatch = 0;
+my $repair = 0;
 
 for my $arg (@ARGV) {
     $quiet = 1 if $arg eq '--quiet';
     $no_restart = 1 if $arg eq '--no-restart';
     $unpatch = 1 if $arg eq '--unpatch';
+    $repair = 1 if $arg eq "--repair";
 }
 
 my $SITELIB = $ENV{PVE_NAS_SITELIB} // $Config{sitelib};
@@ -119,8 +122,9 @@ sub backup_file {
 }
 
 sub perl_syntax_ok {
-    my ($file) = @_;
-    my ($rc, $out) = capture($^X, '-c', $file);
+    my ($file, @libs) = @_;
+    my @inc = map { "-I$_" } grep { defined && length } @libs;
+    my ($rc, $out) = capture($^X, @inc, '-c', $file);
     return (0, $out) if $rc != 0;
     return (1, $out);
 }
@@ -170,6 +174,7 @@ if ($unpatch) {
     unlink($JS_DST);
     unlink("$PERL_VENDOR/NasMount.pm");
     unlink("$PERL_VENDOR/NasMount/LXC.pm");
+    unlink("$PERL_VENDOR/NasMount/PVEStorage.pm");
     rmdir("$PERL_VENDOR/NasMount");
     unlink("$PERL_VENDOR/API2/NasMount.pm");
     unlink("$SBIN/pve-nas");
@@ -200,59 +205,88 @@ if ($unpatch) {
 
 info("using perl sitelib: $SITELIB");
 
-# locate the source tree (repo checkout or an earlier installation)
-my $srcroot = $ENV{PVE_NAS_SRC};
-if (!$srcroot) {
-    my $guess = dirname(__FILE__) . '/..';
-    $srcroot = $guess if -d "$guess/backend";
-}
-if (!$srcroot && -d "$LIBDIR/backend") {
-    $srcroot = $LIBDIR;
-}
-fail("cannot locate source tree (set PVE_NAS_SRC)") if !$srcroot || !-d "$srcroot/backend";
+# In --repair mode (used by the .deb dpkg trigger and by the systemd path
+# watcher) the backend modules, CLI, systemd units and frontend JS are
+# already in place (installed by the package or by an earlier full run).
+# Only the two things that an upstream upgrade can destroy are re-applied:
+# the sitelib bootstrap and the script tag in index.html.tpl.
+my $bootstrap_src;
 
-# copy the tree into /usr/local/lib/pve-nas so the installed pve-nas-patch
-# can re-apply itself after upgrades
-if (!$PREFIX && $srcroot ne $LIBDIR) {
-    for my $dir (qw(backend frontend sbin systemd patch)) {
-        copy_tree("$srcroot/$dir", "$LIBDIR/$dir") if -d "$srcroot/$dir";
+if ($repair) {
+    my @cands;
+    push @cands, $ENV{PVE_NAS_SRC} if $ENV{PVE_NAS_SRC};
+    push @cands, "$PREFIX/usr/lib/pve-nas-mount", "$PREFIX$LIBDIR";
+    for my $c (@cands) {
+        next if !defined $c;
+        if (-f "$c/backend/bootstrap/PVE/API2.pm") {
+            $bootstrap_src = "$c/backend/bootstrap/PVE/API2.pm";
+            last;
+        }
     }
-    $srcroot = $LIBDIR;
-    info("source tree copied to $LIBDIR");
-}
+    fail("repair: cannot find bootstrap source (reinstall pve-nas-mount)") if !$bootstrap_src;
+    info("repair mode: re-applying API bootstrap and frontend script tag");
+} else {
+    # locate the source tree (repo checkout or an earlier installation)
+    my $srcroot = $ENV{PVE_NAS_SRC};
+    if (!$srcroot) {
+        my $guess = dirname(__FILE__) . '/..';
+        $srcroot = $guess if -d "$guess/backend";
+    }
+    if (!$srcroot && -d "$LIBDIR/backend") {
+        $srcroot = $LIBDIR;
+    }
+    fail("cannot locate source tree (set PVE_NAS_SRC)") if !$srcroot || !-d "$srcroot/backend";
 
-# 1. backend modules (plain new files, never touched by pve-manager)
-for my $mod (qw(NasMount.pm NasMount/LXC.pm API2/NasMount.pm)) {
-    my $src = "$srcroot/backend/PVE/$mod";
-    my $dst = "$PERL_VENDOR/$mod";
-    my ($ok, $out) = perl_syntax_ok($src);
-    fail("syntax check failed for $src:\n$out") if !$ok;
-    install_file($src, $dst, 0644);
-}
+    # copy the tree into /usr/local/lib/pve-nas so the installed pve-nas-patch
+    # can re-apply itself after upgrades
+    if (!$PREFIX && $srcroot ne $LIBDIR) {
+        for my $dir (qw(backend frontend sbin systemd patch)) {
+            copy_tree("$srcroot/$dir", "$LIBDIR/$dir") if -d "$srcroot/$dir";
+        }
+        $srcroot = $LIBDIR;
+        info("source tree copied to $LIBDIR");
+    }
 
-# 2. CLI and helper scripts
-install_file("$srcroot/sbin/pve-nas", "$SBIN/pve-nas", 0755);
-install_file("$srcroot/patch/pve-nas-patch", "$SBIN/pve-nas-patch", 0755);
+    # 1. backend modules (plain new files, never touched by pve-manager)
+    for my $mod (qw(NasMount.pm NasMount/LXC.pm NasMount/PVEStorage.pm API2/NasMount.pm)) {
+        my $src = "$srcroot/backend/PVE/$mod";
+        my $dst = "$PERL_VENDOR/$mod";
+        my ($ok, $out) = perl_syntax_ok($src, "$srcroot/backend");
+        fail("syntax check failed for $src:\n$out") if !$ok;
+        install_file($src, $dst, 0644);
+    }
 
-# 3. systemd units (retry timer, patch path watcher)
-for my $unit (
-    qw(pve-nas-reconcile.service pve-nas-reconcile.timer pve-nas-patch.service pve-nas-patch.path))
-{
-    install_file("$srcroot/systemd/$unit", "$SYSTEMD/$unit", 0644);
+    # 2. CLI and helper scripts
+    install_file("$srcroot/sbin/pve-nas", "$SBIN/pve-nas", 0755);
+    install_file("$srcroot/patch/pve-nas-patch", "$SBIN/pve-nas-patch", 0755);
+
+    # 3. systemd units (retry timer, patch path watcher)
+    for my $unit (
+        qw(pve-nas-reconcile.service pve-nas-reconcile.timer pve-nas-patch.service pve-nas-patch.path))
+    {
+        install_file("$srcroot/systemd/$unit", "$SYSTEMD/$unit", 0644);
+    }
+
+    # 5a. frontend JS
+    install_file("$srcroot/frontend/pve-nas.js", $JS_DST, 0644);
+
+    $bootstrap_src = "$srcroot/backend/bootstrap/PVE/API2.pm";
 }
 
 # 4. API bootstrap into sitelib (shadows /usr/share/perl5/PVE/API2.pm, which
 #    stays untouched, so pve-manager upgrades cannot remove the registration)
-my $bootstrap_src = "$srcroot/backend/bootstrap/PVE/API2.pm";
 {
     my ($ok, $out) = perl_syntax_ok($bootstrap_src);
     fail("syntax check failed for $bootstrap_src:\n$out") if !$ok;
 }
-backup_file($BOOTSTRAP_DST);
-install_file($bootstrap_src, $BOOTSTRAP_DST, 0644);
+if ($repair && -f $BOOTSTRAP_DST && (read_file($BOOTSTRAP_DST) // '') eq (read_file($bootstrap_src) // '')) {
+    info("bootstrap $BOOTSTRAP_DST already up to date");
+} else {
+    backup_file($BOOTSTRAP_DST);
+    install_file($bootstrap_src, $BOOTSTRAP_DST, 0644);
+}
 
-# 5. frontend JS and script tag in index.html.tpl
-install_file("$srcroot/frontend/pve-nas.js", $JS_DST, 0644);
+# 5. script tag in index.html.tpl
 if (-f $INDEX_TPL) {
     my $content = read_file($INDEX_TPL);
     fail("cannot read $INDEX_TPL") if !defined $content;

@@ -1,0 +1,24 @@
+Package: pve-nas-mount
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: all
+Depends: perl, nfs-common, cifs-utils, smbclient, pve-manager
+Maintainer: Ouyangyouzi <Ouyangyouzi@users.noreply.github.com>
+Installed-Size: @SIZE@
+Homepage: https://github.com/Ouyangyouzi/pve-nas-mount
+Description: NFS/SMB mount and LXC bind mount manager for Proxmox VE
+ Manages host-side NFS and SMB (CIFS) mounts and LXC bind mount points from
+ the Proxmox VE web interface:
+ .
+  * add / edit / mount / unmount / delete NFS and SMB mounts, with share
+    discovery (showmount / smbclient), credential testing and automatic
+    retry on failure
+  * register a managed mount as a Proxmox VE Directory storage, usable by
+    VMs, containers and backup jobs
+  * add or edit container mount points (mpN) from the container Resources tab
+    with automatic RequiresMountsFor= boot ordering
+ .
+ Changes are written to marked blocks in /etc/fstab; user-written entries
+ are never touched. A dpkg trigger and a systemd path unit re-apply the
+ frontend integration after pve-manager upgrades.

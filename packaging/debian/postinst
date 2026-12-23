@@ -1,0 +1,30 @@
+#!/bin/sh
+# pve-nas-mount postinst: re-apply the plugin integration after installs and
+# after pve-manager / perl upgrades (declared in DEBIAN/triggers).
+set -e
+
+PATCH=/usr/sbin/pve-nas-patch
+
+case "$1" in
+    configure)
+        if [ -x "$PATCH" ]; then
+            if [ -d /run/systemd/system ]; then
+                "$PATCH" --repair \
+                    || echo "pve-nas-mount: warning: pve-nas-patch --repair failed (see messages above)" >&2
+            else
+                "$PATCH" --repair --no-restart \
+                    || echo "pve-nas-mount: warning: pve-nas-patch --repair failed (see messages above)" >&2
+            fi
+        fi
+        ;;
+    triggered)
+        # pve-manager or perl just replaced files we depend on; re-apply
+        # quietly and without restarting services (the other package does)
+        if [ -x "$PATCH" ]; then
+            "$PATCH" --repair --no-restart --quiet \
+                || echo "pve-nas-mount: warning: re-applying after upgrade failed; run 'pve-nas-patch --repair' manually" >&2
+        fi
+        ;;
+esac
+
+exit 0

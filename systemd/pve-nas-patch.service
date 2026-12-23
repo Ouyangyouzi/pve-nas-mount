@@ -1,6 +1,7 @@
 [Unit]
 Description=pve-nas-mount: re-apply plugin files
+After=pve-cluster.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/pve-nas-patch --no-restart --quiet
+ExecStart=/usr/sbin/pve-nas-patch --repair --no-restart --quiet

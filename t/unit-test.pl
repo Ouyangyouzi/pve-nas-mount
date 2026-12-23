@@ -20,6 +20,7 @@ use JSON ();
 use PVE::Tools;
 use PVE::NasMount;
 use PVE::NasMount::LXC;
+use PVE::NasMount::PVEStorage;
 use PVE::LXC::Config;
 
 my $FSTAB = '/etc/fstab';
@@ -516,6 +517,174 @@ ok(!eval { PVE::NasMount::LXC::set_mountpoint(106, { id => 'nosuch' }); },
 ok(!eval { PVE::NasMount::LXC::delete_mountpoint(106, 'mp7'); }, 'lxc del: missing mp rejected');
 ok(!eval { PVE::NasMount::LXC::list_mountpoints(999); }, 'lxc list: unknown container rejected');
 ok(!eval { PVE::NasMount::LXC::set_mountpoint(50, { source => '/mnt/data' }); }, 'lxc add: invalid vmid rejected');
+
+
+# ===========================================================================
+# M5: register mounts as PVE storage (in-memory storage.cfg fake)
+# ===========================================================================
+
+my %PVE_STORAGES;
+{
+    no warnings 'redefine';
+    *PVE::NasMount::PVEStorage::storage_load = sub {
+        return { ids => { %PVE_STORAGES } };
+    };
+    *PVE::NasMount::PVEStorage::storage_write = sub {
+        my ($cfg) = @_;
+        %PVE_STORAGES = %{ $cfg->{ids} };
+        return 1;
+    };
+    *PVE::NasMount::PVEStorage::storage_lock = sub {
+        my ($code) = @_;
+        return $code->();
+    };
+    *PVE::NasMount::PVEStorage::storage_validate = sub {
+        my ($sid, $scfg) = @_;
+        die "invalid storage id\n" if $sid !~ /^[a-z][a-z0-9_.-]{0,48}[a-z0-9]$/;
+        die "invalid path\n" if !defined($scfg->{path}) || $scfg->{path} !~ m{^/};
+        die "invalid content\n" if ($scfg->{content} // '') =~ /bogus/;
+        my %content = map { $_ => 1 } grep { length } split(/,/, $scfg->{content} // '');
+        return {
+            type => 'dir',
+            path => $scfg->{path},
+            content => \%content,
+            shared => $scfg->{shared} ? 1 : 0,
+            'is_mountpoint' => '1',
+        };
+    };
+}
+
+my $sr = PVE::NasMount::update_mount(
+    'nas-store',
+    {
+        type            => 'nfs',
+        server          => '10.10.10.8',
+        export          => '/export/nas',
+        target          => '/mnt/nas-store',
+        pve_storage     => 1,
+        storage_id      => 'nas-store',
+        storage_content => 'backup,iso',
+        storage_shared  => 0,
+    },
+);
+ok(exists $PVE_STORAGES{'nas-store'}, 'storage: entry created in storage.cfg');
+is($PVE_STORAGES{'nas-store'}{type}, 'dir', 'storage: registered as dir storage');
+is($PVE_STORAGES{'nas-store'}{path}, '/mnt/nas-store', 'storage: path is the mount target');
+is_deeply(
+    [ sort keys %{ $PVE_STORAGES{'nas-store'}{content} } ],
+    [ 'backup', 'iso' ],
+    'storage: content types stored',
+);
+is($PVE_STORAGES{'nas-store'}{shared}, 0, 'storage: not shared by default');
+is($sr->{storage_id}, 'nas-store', 'storage: update result reports storage id');
+my ($sitem) = grep { $_->{id} eq 'nas-store' } @{ PVE::NasMount::list_mounts() };
+is($sitem->{pve_storage}, 1, 'storage: list shows pve_storage flag');
+is($sitem->{storage_id}, 'nas-store', 'storage: list shows storage id');
+
+# default storage ID = mount ID, default content
+my $sr2 = PVE::NasMount::update_mount(
+    'smb-store',
+    {
+        type        => 'cifs',
+        server      => '10.10.10.9',
+        share       => 'share1',
+        username    => 'u',
+        password    => 'p',
+        target      => '/mnt/smb-store',
+        pve_storage => 1,
+    },
+);
+ok(exists $PVE_STORAGES{'smb-store'}, 'storage: default storage id equals mount id');
+is(
+    join(',', sort keys %{ $PVE_STORAGES{'smb-store'}{content} }),
+    'backup,import,iso,vztmpl',
+    'storage: default content backup,iso,vztmpl,import',
+);
+is($PVE_STORAGES{'smb-store'}{path}, '/mnt/smb-store', 'storage: second mount gets its own storage');
+
+# independent hosts / multiple mounts are supported side by side
+my ($smitem) = grep { $_->{id} eq 'smb-store' } @{ PVE::NasMount::list_mounts() };
+isnt($sitem->{server}, $smitem->{server}, 'storage: different servers supported for multiple mounts');
+
+# shared flag and content update
+PVE::NasMount::update_mount('nas-store', { storage_shared => 1 });
+is($PVE_STORAGES{'nas-store'}{shared}, 1, 'storage: shared flag updated');
+PVE::NasMount::update_mount('nas-store', { storage_content => 'backup,iso,vztmpl,snippets' });
+is_deeply(
+    [ sort keys %{ $PVE_STORAGES{'nas-store'}{content} } ],
+    [ 'backup', 'iso', 'snippets', 'vztmpl' ],
+    'storage: content updated',
+);
+
+# target change moves the storage entry along
+PVE::NasMount::update_mount('nas-store', { target => '/mnt/nas-store2' });
+is($PVE_STORAGES{'nas-store'}{path}, '/mnt/nas-store2', 'storage: path follows target change');
+
+# renaming the storage id removes the old entry and creates the new one
+PVE::NasMount::update_mount('nas-store', { storage_id => 'nas-store-b' });
+ok(!exists $PVE_STORAGES{'nas-store'}, 'storage: old id removed on rename');
+ok(exists $PVE_STORAGES{'nas-store-b'}, 'storage: new id created on rename');
+is($PVE_STORAGES{'nas-store-b'}{path}, '/mnt/nas-store2', 'storage: renamed entry keeps path');
+
+# conflict with a storage that points somewhere else -> warning, foreign entry untouched
+$PVE_STORAGES{taken} = {
+    type => 'dir',
+    path => '/mnt/other',
+    content => { backup => 1 },
+    shared => 0,
+    'is_mountpoint' => '1',
+};
+my $cr = PVE::NasMount::update_mount('nas-store', { storage_id => 'taken' });
+ok(defined $cr->{warning}, 'storage: conflicting storage id reported as warning');
+like($cr->{warning}, qr/冲突|已存在/, 'storage: conflict warning explains the problem');
+is($PVE_STORAGES{taken}{path}, '/mnt/other', 'storage: conflicting foreign storage left untouched');
+ok(exists $PVE_STORAGES{'nas-store-b'}, 'storage: previous storage kept when rename fails');
+
+# restore a valid storage id after the failed rename
+my $rr = PVE::NasMount::update_mount('nas-store', { storage_id => 'nas-store-b' });
+is($PVE_STORAGES{'nas-store-b'}{path}, '/mnt/nas-store2', 'storage: restore valid storage id after conflict');
+ok(defined $rr->{warning}, 'storage: skipped manual storage reported on rename away');
+
+# disabling removes the managed entry but never a storage that was edited by hand
+my $sdr = PVE::NasMount::update_mount('nas-store', { pve_storage => 0 });
+ok(!exists $PVE_STORAGES{'nas-store-b'}, 'storage: entry removed when pve_storage disabled');
+ok(!defined $sdr->{warning}, 'storage: clean disable has no warning');
+ok(exists $PVE_STORAGES{taken}, 'storage: foreign/manual storage kept on disable');
+is($PVE_STORAGES{taken}{path}, '/mnt/other', 'storage: manual storage content untouched');
+my ($ditem) = grep { $_->{id} eq 'nas-store' } @{ PVE::NasMount::list_mounts() };
+is($ditem->{pve_storage}, 0, 'storage: mount flag cleared after disable');
+
+# deleting a mount removes its PVE storage entry
+PVE::NasMount::unmount_mount('smb-store');
+PVE::NasMount::delete_mount('smb-store');
+ok(!exists $PVE_STORAGES{'smb-store'}, 'storage: entry removed together with the mount');
+
+# validation errors
+ok(
+    !eval {
+        PVE::NasMount::update_mount(
+            'bad-store',
+            {
+                type => 'nfs', server => '10.10.10.8', export => '/x', target => '/mnt/bad',
+                pve_storage => 1, storage_id => 'Bad ID!',
+            },
+        );
+    },
+    'storage: invalid storage id rejected',
+);
+ok(
+    !eval {
+        PVE::NasMount::update_mount(
+            'bad-store',
+            {
+                type => 'nfs', server => '10.10.10.8', export => '/x', target => '/mnt/bad',
+                pve_storage => 1, storage_content => 'backup,bogus',
+            },
+        );
+    },
+    'storage: invalid content type rejected',
+);
+ok(!exists $PVE_STORAGES{'bad-store'}, 'storage: rejected definition not registered');
 
 
 done_testing();

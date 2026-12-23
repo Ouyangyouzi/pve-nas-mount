@@ -2,11 +2,33 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1（后端 + CLI + API）、M2（LXC 挂载点 API）、M3（前端图形界面）已完成并在真实 PVE 9.2.2 上验证**，135 项本地单元测试通过；M4（.deb 打包 / 一键安装脚本 / GitHub Actions 发布）待做。
+> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，168 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.0.0）。
+
+## 安装
+
+在 PVE 主机上以 root 执行一行命令（自动下载 GitHub Release 里的 `.deb`、校验 SHA256、用 apt 安装并处理依赖）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/install.sh | bash
+```
+
+指定版本 / 卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/install.sh | bash -s -- --version 1.0.0
+curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/install.sh | bash -s -- --purge
+```
+
+安装完刷新 PVE 网页（Ctrl+F5）即可看到界面。也可以直接用 Release 里的 `.deb`：`apt-get install -y ./pve-nas-mount_1.0.0_all.deb`；本地从源码构建：`bash packaging/build-deb.sh`（产物在 `dist/`）。
+
+卸载（`--uninstall`）会移除插件界面与 API，但**保留** `/etc/pve/priv/nas-mounts.json`、`/etc/nas-credentials/`、`/etc/fstab` 托管块和已注册的 PVE 存储；需要的话手动清理。
 
 ## 功能
 
 - 任意修改 NFS 的服务器 / 导出路径，SMB 的服务器 / 共享名，挂载目录，挂载参数
+- **可同时挂载多个 NFS 和多个 SMB**，服务器 IP 可以各不相同：每条挂载有独立的 ID、服务器、共享/导出、主机挂载目录、SMB 凭据、重试规则和可选 PVE 存储
+- **注册为 PVE 存储**：每条挂载可勾选「PVE 存储」，自动在 `/etc/pve/storage.cfg` 写入对应的 `dir` 存储（可选内容类型：备份 / ISO / 容器模板 / 磁盘映像 / 容器根目录 / 片段 / 导入，可设共享），数据中心 → 存储 里直接可见可用；修改挂载目录、存储 ID 或关闭开关时自动同步，删除挂载时一并清理（只删插件自己建的条目）
 - SMB 直接填用户名密码，保存前可点"测试认证"验证
 - 添加时自动探测服务器上的导出路径（`showmount -e`）或共享（`smbclient -L`）
 - 挂载规则可选：快速失败（`soft,timeo=15,retrans=2`）/ 稳定（`hard`）/ 自动按需（`x-systemd.automount`），`_netdev`、`nofail` 独立开关
@@ -21,8 +43,9 @@ Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `m
 
 安装后刷新 PVE 网页（或重新登录）：
 
-- **节点视图 → 磁盘 → NAS 挂载**：列表显示每个挂载的 ID、类型、服务器、导出/共享、主机目录、状态、使用量；工具栏上有「新增 NFS 挂载」「新增 SMB 挂载」「刷新」「挂载」「卸载」「编辑」「删除」。
-- **新增 / 编辑挂载对话框**：填服务器、导出路径或 SMB 共享、用户名 / 密码（SMB）、主机挂载目录、挂载参数，以及 `_netdev` / `nofail` / 自动挂载 / 自动重试（间隔、最大次数）。点**「扫描共享」**会列出服务器上的 NFS 导出或 SMB 共享（下拉可选），点**「测试连接」**在保存前验证。
+- **节点视图 → 磁盘 → NAS 挂载**：列表显示每个挂载的 ID、类型、服务器、导出/共享、主机目录、状态、使用量、PVE 存储；工具栏上有「新增 NFS 挂载」「新增 SMB 挂载」「刷新」「挂载」「卸载」「编辑」「删除」。可以无限添加多条，NFS 和 SMB 混用、指向不同 IP 都可以。
+- **数据中心 → 存储 → 新增 → 「NAS 挂载：SMB / NFS（注册为 PVE 存储）」**：从 PVE 存储入口直接创建插件挂载，对话框里默认勾选「PVE 存储」，保存后挂载和 PVE 存储一起建好，列表自动刷新。
+- **新增 / 编辑挂载对话框**：填服务器、导出路径或 SMB 共享、用户名 / 密码（SMB）、主机挂载目录、挂载参数，以及 `_netdev` / `nofail` / 自动挂载 / 自动重试（间隔、最大次数）；底部是「PVE 存储」区（存储 ID、是否共享、存储内容类型）。点**「扫描共享」**会列出服务器上的 NFS 导出或 SMB 共享（下拉可选），点**「测试连接」**在保存前验证。
 - **容器视图 → 资源 → 新增 → 挂载 NAS 到容器（NFS / SMB）**：下拉选择已配置的 NAS 挂载（或直接点对话框里的「新建 NFS 挂载…」「新建 SMB 挂载…」现场创建），填容器内路径和可选的 `mpN`，保存即写入容器的挂载点并自动生成 `RequiresMountsFor` 依赖；容器正在运行时提示是否立即重启。
 - **新增 → 编辑挂载点（NAS / 绑定路径）**：修改已有绑定挂载点的容器内路径、只读、备份。
 - 界面为中文 / 英文双语（跟随 PVE 语言自动切换）。
@@ -31,10 +54,10 @@ Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `m
 
 | 文件 | pve-manager 升级时 | 处理方式 |
 |---|---|---|
-| `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | systemd path unit 监听模板与 pvemanagerlib.js 变化后自动重插 `<script src="/pve2/js/pve-nas.js?ver=...">`（M4 会再加 dpkg trigger） |
-| `/usr/share/perl5/PVE/API2.pm` | 被覆盖 | **完全不修改**。API 注册写在 perl sitelib 的 `PVE/API2.pm` 引导文件里，它先加载原版再追加注册 |
-| `/usr/share/perl5/PVE/NasMount.pm` 等新文件 | 不受影响 | 不属于任何 PVE 包 |
-| `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/systemd/system/pve-container@*.d/` | 不受影响 | 插件自己的数据 |
+| `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | **dpkg trigger**（`interest-noawait /usr/share/pve-manager/index.html.tpl`、`js/pvemanagerlib.js`、`/usr/share/perl5/PVE/API2.pm`、`/usr/bin/perl`）在升级结束时自动运行 `pve-nas-patch --repair` 重插 `<script src="/pve2/js/pve-nas.js?ver=...">`；**systemd path unit** 作为第二道保险，监听这些文件变化后同样自动重打 |
+| `/usr/share/perl5/PVE/API2.pm` | 被覆盖 | **完全不修改**。API 注册写在 perl sitelib 的 `PVE/API2.pm` 引导文件里，它先加载原版再追加注册；perl 大版本升级导致 sitelib 路径变化时，触发器/`--repair` 会按当前 `$Config{sitelib}` 重新安装引导文件 |
+| `/usr/share/perl5/PVE/NasMount.pm` 等新文件、`/usr/share/pve-manager/js/pve-nas.js`、systemd 单元 | 不受影响 | 由 `.deb` 拥有，不属于任何 PVE 包 |
+| `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/pve/storage.cfg` 里的存储、`pve-container@*.d/` | 不受影响 | 插件自己的数据 |
 
 ## 架构
 
@@ -50,24 +73,32 @@ PVE::NasMount（核心库）
    ├─ /etc/nas-credentials/<id>.cred     mount.cifs 用的凭据文件
    ├─ /etc/fstab 托管块                  每个启用条目一个块
    ├─ /run/pve-nas/state.json            重试计数 / 暂停标记
+   ├─ PVE::NasMount::LXC                 容器 mpN + RequiresMountsFor drop-in
+   ├─ PVE::NasMount::PVEStorage          可选：/etc/pve/storage.cfg 目录存储同步
    └─ mount / umount / showmount / smbclient / pct
 ```
 
 ### 仓库结构
 
 ```
-backend/PVE/NasMount.pm              核心库
-backend/PVE/API2/NasMount.pm         REST API
+VERSION                              发布版本号（控制 .deb 版本与 tag）
+install.sh                           一键安装 / 卸载脚本（从 GitHub Release 下载 .deb）
+packaging/build-deb.sh               用 dpkg-deb 从仓库直接构建 .deb（不需要 debhelper）
+packaging/debian/                    control 模板、postinst、prerm、postrm、dpkg triggers
+backend/PVE/NasMount.pm              核心库（配置、fstab、凭据、重试）
 backend/PVE/NasMount/LXC.pm          LXC 挂载点（mpN）与容器启动依赖
+backend/PVE/NasMount/PVEStorage.pm   挂载注册为 PVE 存储（/etc/pve/storage.cfg）
+backend/PVE/API2/NasMount.pm         REST API
 backend/bootstrap/PVE/API2.pm        安装到 perl sitelib 的引导文件（不改原版 API2.pm）
 sbin/pve-nas                         命令行工具
-patch/pve-nas-patch                  幂等安装 / 重打补丁脚本
+patch/pve-nas-patch                  幂等安装 / --repair 重打补丁 / --unpatch
 systemd/pve-nas-reconcile.{service,timer}   自动重试（每 15 秒）
-systemd/pve-nas-patch.{service,path}        pve-manager 升级后自动重打补丁
-frontend/pve-nas.js                  前端：节点「NAS 挂载」标签页 + 容器挂载点对话框 + PVE 视图挂接
+systemd/pve-nas-patch.{service,path}        pve-manager / perl 升级后自动重打补丁
+frontend/pve-nas.js                  前端：节点「NAS 挂载」+ 容器挂载点 + 数据中心存储入口
 ci/check-anchors.sh                  锚点检查（CI 每周抓取 pve-manager 源码核对）
-.github/workflows/anchor-check.yml   GitHub Actions：单元测试 + 锚点监控
-t/unit-test.pl                       离线单元测试（135 项，无需 PVE 主机）
+.github/workflows/anchor-check.yml   CI：单元测试 + 锚点监控 + 构建 .deb
+.github/workflows/release.yml        tag v* 时构建 .deb 并创建 GitHub Release
+t/unit-test.pl                       离线单元测试（168 项，无需 PVE 主机）
 ```
 
 ## REST API
@@ -97,7 +128,7 @@ curl -sk -b "PVEAuthCookie=$TICKET" -H "CSRFPreventionToken: $CSRF" \
   -d id=nas -d type=nfs -d server=11.11.11.9 -d export=/export/nas-nfs -d target=/mnt/nas
 ```
 
-字段：`id`（`[a-z][a-z0-9_-]{0,20}`）、`type`（`nfs`/`cifs`）、`server`、`export`（NFS）、`share`（SMB）、`target`、`options`、`enabled`、`netdev`、`nofail`、`automount`、`username`/`password`/`domain`、`retry_enabled`、`retry_interval`（5–3600 秒）、`retry_max`（0 = 无限）、`comment`。
+字段：`id`（`[a-z][a-z0-9_-]{0,20}`）、`type`（`nfs`/`cifs`）、`server`、`export`（NFS）、`share`（SMB）、`target`、`options`、`enabled`、`netdev`、`nofail`、`automount`、`username`/`password`/`domain`、`retry_enabled`、`retry_interval`（5–3600 秒）、`retry_max`（0 = 无限）、`comment`，以及 PVE 存储相关：`pve_storage`（0/1）、`storage_id`（默认同挂载 ID）、`storage_content`（逗号分隔，可选 `backup,iso,vztmpl,images,rootdir,snippets,import`，默认 `backup,iso,vztmpl,import`）、`storage_shared`（0/1）。
 
 `options` 只接受 `key` 或 `key=value`（字母数字与 `_ . - : / @ + =`），`credentials`、`_netdev`、`nofail`、`x-systemd.*` 由插件管理，不允许手填。
 
@@ -132,7 +163,7 @@ pve-nas lxc del 106 mp2
 perl t/unit-test.pl
 ```
 
-用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 135 项断言。无需 PVE 主机。
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 168 项断言（含挂载注册为 PVE 存储的创建/更新/改名/冲突/禁用/删除测试）。无需 PVE 主机。
 
 ## 许可证
 
@@ -140,7 +171,7 @@ AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
 
 ## 实测记录（PVE 9.2.2 测试节点）
 
-M1 + M2 + M3 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 与浏览器界面验证：
+M1–M4 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 与浏览器界面验证：
 
 - `pve-nas-patch --no-restart`：安装、API 注册自检、前端锚点自检、`pvesh get /nas/pve/mounts` 自检全部通过
 - `pvesh` 与真实 HTTPS（pveproxy + CSRF）两条路径都验证了：`GET/POST/PUT/DELETE /mounts`、`mount`、`unmount`、`discover`（NFS 与 SMB）、`test`、`reconcile`
@@ -149,6 +180,16 @@ M1 + M2 + M3 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用�
   - 节点视图「磁盘 → NAS 挂载」标签页正常打开，列表显示已挂载 SMB 的容量与状态
   - 「新增 SMB 挂载」对话框里填 `10.10.10.8` + 用户名 `fannas` + 密码，点「扫描共享」列出 7 个共享（isos / mswu / strm / zx-pool / nvr / nas-nfs / pve）并可下拉选择；「测试连接」返回“认证成功，共享 nvr 存在”；保存后主机 `/mnt/nvr` 成功挂载 `//10.10.10.8/nvr`（932G，含 `easynvr_rec`）
   - 容器 CT 100「资源 → 新增 → 挂载 NAS 到容器（NFS / SMB）」选择 `smb-nvr`，容器内路径 `/mnt/nvr`，自动分配 `mp0: /mnt/nvr,mp=/mnt/nvr,backup=0`，并生成 `pve-container@100.service.d/nas-mounts.conf`（`RequiresMountsFor=/mnt/nvr`）；启动 CT 100 后容器内 `df -h /mnt/nvr` 与 `ls /mnt/nvr` 都看到 NAS 共享
+- **多挂载 + 注册为 PVE 存储**（M4 期间实测）：
+  - 同时存在 3 条挂载：`nfs-nvr`（NFS `11.11.11.9:/nvr` → `/mnt/nfs-nvr`）、`smb-isos`（SMB `//10.10.10.8/isos` → `/mnt/isos`）、`smb-nvr`（SMB `//10.10.10.8/nvr` → `/mnt/nvr`），两条 SMB 来自同一服务器不同共享、NFS 来自另一台服务器，全部同时挂载正常（`pve-nas list`、节点「NAS 挂载」列表、`mount` 输出均正确）
+  - 数据中心 → 存储 → 新增 菜单顶部出现「NAS 挂载：SMB（注册为 PVE 存储）」「NAS 挂载：NFS（注册为 PVE 存储）」；从该入口打开对话框默认勾选「PVE 存储」，扫描共享、保存后 `/etc/pve/storage.cfg` 自动写入 `dir: smb-isos`、`dir: nfs-nvr` 等条目（`path` 为挂载目录、`is_mountpoint 1`、内容类型可选），数据中心存储列表与左侧资源树立刻出现对应存储，pvestatd 正常激活并在共享上创建 `dump/import/template` 子目录
+  - 修改挂载目录 / 存储 ID、关闭「PVE 存储」开关、删除挂载时存储配置自动跟随；已存在且指向其它目录的同名存储只报 warning，不会被覆盖（单测 33 项覆盖这些分支）
+- **M4 打包与升级恢复**（在测试机 Debian 13 / dpkg 1.22 上实测）：
+  - `bash packaging/build-deb.sh` 构建 `pve-nas-mount_1.0.0_all.deb`（~33 KB）与 `SHA256SUMS`，`dpkg-deb -I/-c` 内容齐全
+  - `dpkg -i` 安装：postinst 自动跑 `pve-nas-patch --repair` → 安装 sitelib bootstrap、往 `index.html.tpl` 插入脚本标签、启用 `pve-nas-reconcile.timer` 与 `pve-nas-patch.path`（单元文件在 `/usr/lib/systemd/system`）、重启 pvedaemon/pveproxy，pvesh 自检通过；原有挂载、fstab 托管块、存储配置全部保留
+  - **dpkg trigger 实测**：删掉 `index.html.tpl` 里的插件标签模拟 pve-manager 升级覆盖 → `dpkg-trigger --no-await /usr/share/pve-manager/index.html.tpl` + `dpkg --triggers-only pve-nas-mount` → 插件标签自动恢复
+  - **systemd path unit 实测**：`pve-nas-patch.path` 运行中再次删掉标签 → 约 2 秒内 `pve-nas-patch.service` 自动执行 `--repair`，标签恢复
+  - `dpkg --remove pve-nas-mount`：prerm 清理 sitelib bootstrap 与脚本标签，包文件移除；`/etc/pve/priv/nas-mounts.json`、`/etc/nas-credentials/`、fstab 托管块、`/etc/pve/storage.cfg` 里的存储条目均保留
 - SMB：空密码 / 匿名挂载被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示；填入真实凭据后挂载成功
 - LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
 - `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
@@ -161,6 +202,7 @@ M1 + M2 + M3 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用�
 4. **mount.cifs 凭据文件不能有空格**：`username = fannas` / `password = xxx` 这种写法 `smbclient -A` 能正常读，但内核 `mount.cifs` 不裁剪等号后的空格，空格的密码直接用 → `STATUS_LOGON_FAILURE` / `mount error(13)`。凭据文件已改为 `username=...` / `password=...`（`mount_mount` 挂载前也会重新生成凭据文件）。
 5. **`Proxmox.Utils.API2Request` 的 URL 规则**：它会给不以 `/api2` 开头的 URL 自动加 `/api2/extjs` 前缀，并要求返回 `{success, data}` 包装；直接传 `/api2/json/...` 会因缺少 `success` 字段被判为失败（界面显示“未知错误”）。前端 API 调用统一用 `/nas/{node}/...`，Ext 数据源（grid store）才用 `/api2/json/nas/{node}/...` 并设 `pageSize: 0`（PVE 接口 schema 拒绝 `page/start/limit` 参数）。
 6. **ExtJS 7 前端挂接**：`'use strict'` 与 `Ext.define({override})` 里的 `callParent` 在 PVE 9 的打包方式下会崩（`Cannot read properties of null (reading 'apply')`）；改为普通原型方法包装。节点标签页必须在 `PVE.panel.Config::insertNodes` 阶段注入（PVE 在该方法后 `delete me.items`，之后再 `me.add` 会报 `items` 未定义）。
+7. **数据中心存储「新增」菜单的版本差异**：PVE 8.x / 9.2 的 `PVE.dc.StorageView` 是静态 `Ext.menu.Menu`（`initComponent` 里按 `PVE.Utils.storageSchema` 生成 `addMenuItems`），而 PVE 9.3 开发版改成了 `AddWizard` + `addActions()` 动作列表。前端两套都挂了钩子：9.2 往工具栏 Add 菜单头部插入两条菜单项，9.3+ 往动作列表头部插入对应 action 并拦截 `choose`/`select` 打开插件对话框。
 
 另外两个环境相关的注意点（非插件问题）：
 

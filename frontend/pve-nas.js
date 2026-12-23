@@ -100,6 +100,24 @@
         'Select or create a NAS mount': '选择或新建 NAS 挂载',
         'No NAS mounts yet - create one below': '尚未配置 NAS 挂载，请点下方按钮新建',
         'New mount saved, please select the container path if needed': '新挂载已保存，请确认容器内路径',
+        'PVE storage': 'PVE 存储',
+        'register mount directory as Directory storage': '把挂载目录注册为 PVE「目录」存储（数据中心 → 存储可用）',
+        'Storage ID': '存储 ID',
+        'Shared': '共享',
+        'available on all nodes': '所有节点可用（共享存储）',
+        'Content': '存储内容',
+        'Backups': '备份',
+        'ISOs': 'ISO',
+        'Templates': '容器模板',
+        'Disk images': '磁盘映像',
+        'Container rootdir': '容器根目录',
+        'Snippets': '片段',
+        'Import': '导入',
+        'NAS mount: NFS (pve-nas-mount)': 'NAS 挂载：NFS（注册为 PVE 存储）',
+        'NAS mount: SMB (pve-nas-mount)': 'NAS 挂载：SMB（注册为 PVE 存储）',
+        'Mount an NFS/SMB share with the pve-nas-mount plugin and register it as a PVE Directory storage':
+            '用 pve-nas-mount 插件挂载 NFS / SMB，并自动注册为 PVE 目录存储',
+        'Datastore.Allocate permission required': '需要 Datastore.Allocate 权限',
     };
 
     const IS_ZH =
@@ -246,6 +264,70 @@
                 disabled: !isCifs,
             });
 
+            const CONTENT_TYPES = [
+                ['backup', 'Backups'],
+                ['iso', 'ISOs'],
+                ['vztmpl', 'Templates'],
+                ['images', 'Disk images'],
+                ['rootdir', 'Container rootdir'],
+                ['snippets', 'Snippets'],
+                ['import', 'Import'],
+            ];
+            const defaultContent = ['backup', 'iso', 'vztmpl', 'import'];
+            const makeContentBox = (key, label) => ({
+                xtype: 'checkboxfield',
+                name: 'content_' + key,
+                boxLabel: L(label),
+                hideLabel: true,
+                inputValue: 1,
+                uncheckedValue: 0,
+                width: 108,
+                checked: defaultContent.indexOf(key) >= 0,
+            });
+            const storageOnInit =
+                me.withStorage || !!(me.rec && me.rec.get('pve_storage'));
+
+            const pveStorageBox = {
+                xtype: 'checkboxfield',
+                fieldLabel: L('PVE storage'),
+                name: 'pve_storage',
+                inputValue: 1,
+                uncheckedValue: 0,
+                checked: storageOnInit,
+                boxLabel: L('register mount directory as Directory storage'),
+            };
+            const storageFields = [
+                pveStorageBox,
+                {
+                    xtype: 'textfield',
+                    fieldLabel: L('Storage ID'),
+                    name: 'storage_id',
+                    allowBlank: true,
+                    emptyText: me.rec ? me.rec.get('id') : '',
+                },
+                {
+                    xtype: 'checkboxfield',
+                    fieldLabel: L('Shared'),
+                    name: 'storage_shared',
+                    inputValue: 1,
+                    uncheckedValue: 0,
+                    boxLabel: L('available on all nodes'),
+                },
+                {
+                    xtype: 'fieldcontainer',
+                    fieldLabel: L('Content'),
+                    layout: 'hbox',
+                    items: CONTENT_TYPES.slice(0, 4).map((c) => makeContentBox(c[0], c[1])),
+                },
+                {
+                    xtype: 'fieldcontainer',
+                    fieldLabel: '',
+                    labelSeparator: '',
+                    layout: 'hbox',
+                    items: CONTENT_TYPES.slice(4).map((c) => makeContentBox(c[0], c[1])),
+                },
+            ];
+
             let form = Ext.create('Ext.form.Panel', {
                 border: 0,
                 bodyStyle: 'background: transparent',
@@ -353,8 +435,26 @@
                         name: 'comment',
                         allowBlank: true,
                     },
+                    ...storageFields,
                 ],
             });
+
+            const syncStorageFields = function () {
+                let on = !!form.getForm().findField('pve_storage').getValue();
+                form.getForm()
+                    .getFields()
+                    .each(function (f) {
+                        if (f.name && /^(storage_|content_)/.test(f.name)) {
+                            if (on) {
+                                f.enable();
+                            } else {
+                                f.disable();
+                            }
+                        }
+                    });
+            };
+            form.getForm().findField('pve_storage').on('change', syncStorageFields);
+            syncStorageFields();
 
             let statusBox = Ext.create('Ext.form.field.Display', {
                 fieldLabel: L('Status'),
@@ -463,6 +563,7 @@
                         iconCls: 'fa fa-floppy-o',
                         handler: function () {
                             let v = form.getValues();
+                            let fform = form.getForm();
                             let params = {
                                 type: me.mtype,
                                 server: v.server,
@@ -476,7 +577,23 @@
                                 retry_interval: v.retry_interval,
                                 retry_max: v.retry_max,
                                 comment: v.comment || '',
+                                pve_storage: fform.findField('pve_storage').getValue() ? 1 : 0,
                             };
+                            if (params.pve_storage) {
+                                let contents = ['backup', 'iso', 'vztmpl', 'images', 'rootdir', 'snippets', 'import'].filter(
+                                    function (c) {
+                                        return fform.findField('content_' + c).getValue();
+                                    },
+                                );
+                                params.storage_id =
+                                    fform.findField('storage_id').getValue() ||
+                                    v.id ||
+                                    (me.rec ? me.rec.get('id') : '');
+                                params.storage_content = contents.join(',');
+                                params.storage_shared = fform.findField('storage_shared').getValue()
+                                    ? 1
+                                    : 0;
+                            }
                             if (isCifs) {
                                 params.share = v.share;
                                 params.username = v.username || '';
@@ -556,7 +673,18 @@
                     retry_interval: d.retry ? d.retry.interval : 30,
                     retry_max: d.retry ? d.retry.max : 0,
                     comment: d.comment || '',
+                    pve_storage: d.pve_storage ? 1 : 0,
+                    storage_id: d.storage_id || '',
+                    storage_shared: d.storage_shared ? 1 : 0,
                 });
+                let contents = String(d.storage_content || defaultContent.join(',')).split(',');
+                ['backup', 'iso', 'vztmpl', 'images', 'rootdir', 'snippets', 'import'].forEach(
+                    function (c) {
+                        form.getForm()
+                            .findField('content_' + c)
+                            .setValue(contents.indexOf(c) >= 0 ? 1 : 0);
+                    },
+                );
                 if (d.export) {
                     exportCombo.getStore().loadData([{ export: d.export }]);
                 }
@@ -564,6 +692,7 @@
                     shareCombo.getStore().loadData([{ share: d.share }]);
                 }
             }
+            syncStorageFields();
 
             me.form = form;
         },
@@ -618,6 +747,10 @@
                     'last_error',
                     'username',
                     'has_password',
+                    'pve_storage',
+                    'storage_id',
+                    'storage_content',
+                    'storage_shared',
                 ],
                 proxy: {
                     type: 'ajax',
@@ -742,6 +875,15 @@
                                 return '';
                             }
                             return fmtSize(rec.get('used')) + ' / ' + fmtSize(rec.get('size'));
+                        },
+                    },
+                    {
+                        text: L('PVE storage'),
+                        width: 130,
+                        renderer: function (v, meta, rec) {
+                            return rec.get('pve_storage')
+                                ? Ext.htmlEncode(rec.get('storage_id') || rec.get('id'))
+                                : '';
                         },
                     },
                     {
@@ -1319,6 +1461,168 @@
         });
     }
 
+    function storageWizardEntries() {
+        let desc = L(
+            'Mount an NFS/SMB share with the pve-nas-mount plugin and register it as a PVE Directory storage',
+        );
+        let cap = Ext.state.Manager.get('GuiCap');
+        let allocate =
+            cap && cap.storage && cap.storage['Datastore.Allocate']
+                ? undefined
+                : L('Datastore.Allocate permission required');
+        return [
+            {
+                kind: 'cifs',
+                id: 'pvenas:cifs',
+                text: L('NAS mount: SMB (pve-nas-mount)'),
+                description: desc,
+                keywords: 'nas smb cifs samba mount pve-nas-mount',
+                iconCls: 'fa fa-fw fa-hdd-o',
+                disabledReason: allocate,
+            },
+            {
+                kind: 'nfs',
+                id: 'pvenas:nfs',
+                text: L('NAS mount: NFS (pve-nas-mount)'),
+                description: desc,
+                keywords: 'nas nfs mount pve-nas-mount',
+                iconCls: 'fa fa-fw fa-hdd-o',
+                disabledReason: allocate,
+            },
+        ];
+    }
+
+    function openNasMountFromStorage(view, type) {
+        Ext.create('PVE.nas.MountEdit', {
+            autoShow: true,
+            nodename: (window.Proxmox && Proxmox.NodeName) || undefined,
+            targetType: type,
+            withStorage: true,
+            onDone: function () {
+                if (view && Ext.isFunction(view.reloadStore)) {
+                    view.reloadStore();
+                }
+            },
+        });
+    }
+
+    function hookDcStorage() {
+        let viewProto =
+            window.PVE && PVE.dc && PVE.dc.StorageView && PVE.dc.StorageView.prototype;
+        if (!viewProto || viewProto.__pvenasStoragePatched) {
+            return;
+        }
+
+        // PVE 9.3+ (AddWizard with an action list)
+        if (Ext.isFunction(viewProto.addActions)) {
+            let origActions = viewProto.addActions;
+            viewProto.addActions = function () {
+                let actions = origActions.apply(this, arguments) || [];
+                try {
+                    if (
+                        !actions.some(function (a) {
+                            return a && /^pvenas:/.test(a.id || '');
+                        })
+                    ) {
+                        let entries = storageWizardEntries().map(function (e) {
+                            return {
+                                id: e.id,
+                                category: 'network',
+                                text: e.text,
+                                description: e.description,
+                                keywords: e.keywords,
+                                iconCls: e.iconCls,
+                                disabledReason: e.disabledReason,
+                            };
+                        });
+                        actions.unshift.apply(actions, entries);
+                    }
+                } catch (e) {
+                    console.error('pve-nas: cannot extend storage wizard actions', e);
+                }
+                return actions;
+            };
+        }
+
+        // PVE 8.x / 9.2: a static "Add" menu on the storage grid toolbar
+        let origInit = viewProto.initComponent;
+        if (Ext.isFunction(origInit)) {
+            viewProto.initComponent = function () {
+                let me = this;
+                let rv = origInit.apply(me, arguments);
+                try {
+                    let tbar =
+                        me.getDockedItems && me.getDockedItems('toolbar[dock="top"]')[0];
+                    let addBtn =
+                        tbar &&
+                        tbar.items &&
+                        tbar.items.items &&
+                        tbar.items.items.find(function (it) {
+                            return it.menu && it.menu.items && Ext.isFunction(it.menu.insert);
+                        });
+                    if (addBtn && !addBtn.menu.__pvenasHooked) {
+                        addBtn.menu.__pvenasHooked = true;
+                        let items = storageWizardEntries().map(function (e) {
+                            return {
+                                text: e.text,
+                                iconCls: e.iconCls,
+                                handler: function () {
+                                    openNasMountFromStorage(me, e.kind);
+                                },
+                            };
+                        });
+                        items.push({ xtype: 'menuseparator' });
+                        addBtn.menu.insert(0, items);
+                    }
+                } catch (e) {
+                    console.error('pve-nas: cannot extend storage add menu', e);
+                }
+                return rv;
+            };
+        }
+
+        // PVE 9.3+: AddWizard type list -> open our dialog instead of a storage form
+        let wizProto =
+            window.PVE && PVE.storage && PVE.storage.AddWizard && PVE.storage.AddWizard.prototype;
+        if (wizProto && !wizProto.__pvenasWizardPatched && Ext.isFunction(wizProto.initComponent)) {
+            let origWizInit = wizProto.initComponent;
+            wizProto.initComponent = function () {
+                let me = this;
+                let rv = origWizInit.apply(me, arguments);
+                try {
+                    if (me.typeTab && !me.typeTab.__pvenasWizardHooked) {
+                        me.typeTab.__pvenasWizardHooked = true;
+                        let open = function (id) {
+                            if (me.__pvenasLaunched) {
+                                return;
+                            }
+                            if (id !== 'pvenas:nfs' && id !== 'pvenas:cifs') {
+                                return;
+                            }
+                            me.__pvenasLaunched = true;
+                            openNasMountFromStorage(
+                                me.storageView,
+                                id === 'pvenas:cifs' ? 'cifs' : 'nfs',
+                            );
+                            me.close();
+                        };
+                        me.typeTab.on('choose', function (list, id) {
+                            open(id);
+                        });
+                        me.typeTab.on('select', { buffer: 250, fn: function (list, id) { open(id); } });
+                    }
+                } catch (e) {
+                    console.error('pve-nas: cannot hook storage wizard', e);
+                }
+                return rv;
+            };
+            wizProto.__pvenasWizardPatched = true;
+        }
+
+        viewProto.__pvenasStoragePatched = true;
+    }
+
     hookNodeConfig();
     hookLxcResources();
+    hookDcStorage();
 })();
