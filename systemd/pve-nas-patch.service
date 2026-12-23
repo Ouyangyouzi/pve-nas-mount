@@ -1,0 +1,6 @@
+[Unit]
+Description=pve-nas-mount: re-apply plugin files
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pve-nas-patch --no-restart --quiet

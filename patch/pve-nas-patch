@@ -1,13 +1,18 @@
 #!/usr/bin/perl
 
-# pve-nas-patch - (re)install the pve-nas-mount backend files on a Proxmox VE host
+# pve-nas-patch - install / re-apply / remove the pve-nas-mount plugin
 #
 # Idempotent and safe to run after every pve-manager upgrade:
 #   * backend modules go to /usr/share/perl5/PVE (new files only)
-#   * the API registration is a tiny bootstrap placed in perl's sitelib
-#     (searched before /usr/share/perl5), so /usr/share/perl5/PVE/API2.pm
-#     is never modified
+#   * the API registration is a tiny bootstrap in perl's sitelib, so
+#     /usr/share/perl5/PVE/API2.pm is never modified
+#   * the frontend JS goes to /usr/share/pve-manager/js and a single
+#     <script> tag is inserted into index.html.tpl (marked, idempotent)
 #   * nothing is modified if validation fails
+#
+# Usage:
+#   pve-nas-patch [--no-restart] [--quiet]
+#   pve-nas-patch --unpatch [--quiet]
 #
 # This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
 
@@ -22,24 +27,53 @@ use POSIX ();
 
 my $PREFIX = $ENV{PVE_NAS_ROOT} // '';    # testing only
 
-my $PERL_VENDOR = $PREFIX . '/usr/share/perl5/PVE';
-my $SBIN       = $PREFIX . '/usr/sbin';
-my $SYSTEMD    = $PREFIX . '/etc/systemd/system';
-my $BACKUP_DIR = $PREFIX . '/var/backups/pve-nas';
-
-my $SITELIB = $ENV{PVE_NAS_SITELIB} // $Config{sitelib};
-$SITELIB = $PREFIX . $SITELIB if $PREFIX && $SITELIB !~ m{^\Q$PREFIX\E};
+my $LIBDIR       = $PREFIX . '/usr/local/lib/pve-nas';
+my $PERL_VENDOR  = $PREFIX . '/usr/share/perl5/PVE';
+my $SBIN         = $PREFIX . '/usr/sbin';
+my $SYSTEMD      = $PREFIX . '/etc/systemd/system';
+my $MANAGER_DIR  = $PREFIX . '/usr/share/pve-manager';
+my $BACKUP_DIR   = $PREFIX . '/var/backups/pve-nas';
+my $INDEX_TPL    = "$MANAGER_DIR/index.html.tpl";
+my $JS_DST       = "$MANAGER_DIR/js/pve-nas.js";
+my $JS_TAG       = '<script type="text/javascript" src="/pve2/js/pve-nas.js"></script>';
+my $JS_MARKER    = '<!-- pve-nas-mount -->';
+my $BOOTSTRAP_DST;
 
 my $quiet = 0;
 my $no_restart = 0;
+my $unpatch = 0;
 
 for my $arg (@ARGV) {
     $quiet = 1 if $arg eq '--quiet';
     $no_restart = 1 if $arg eq '--no-restart';
+    $unpatch = 1 if $arg eq '--unpatch';
 }
+
+my $SITELIB = $ENV{PVE_NAS_SITELIB} // $Config{sitelib};
+$SITELIB = $PREFIX . $SITELIB if $PREFIX && $SITELIB !~ m{^\Q$PREFIX\E};
+$BOOTSTRAP_DST = "$SITELIB/PVE/API2.pm";
 
 sub info { print "pve-nas-patch: $_[0]\n" if !$quiet; }
 sub fail { die "pve-nas-patch: ERROR: $_[0]\n"; }
+
+sub read_file {
+    my ($file) = @_;
+    open(my $fh, '<', $file) or return undef;
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return $data;
+}
+
+sub write_file_atomic {
+    my ($file, $data, $mode) = @_;
+    my $tmp = "$file.pvenas.tmp.$$";
+    open(my $fh, '>', $tmp) or fail("cannot write $tmp: $!");
+    print $fh $data or fail("cannot write $tmp: $!");
+    close($fh) or fail("cannot write $tmp: $!");
+    chmod($mode, $tmp) if defined $mode;
+    rename($tmp, $file) or fail("cannot rename $tmp -> $file: $!");
+}
 
 sub run {
     my (@cmd) = @_;
@@ -91,11 +125,101 @@ sub perl_syntax_ok {
     return (1, $out);
 }
 
+sub copy_tree {
+    my ($from, $to) = @_;
+
+    return 0 if !-d $from;
+    make_path($to);
+    opendir(my $dh, $from) or fail("cannot read directory $from: $!");
+    my @entries = grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+    closedir($dh);
+    for my $e (@entries) {
+        my ($src, $dst) = ("$from/$e", "$to/$e");
+        if (-d $src) {
+            copy_tree($src, $dst);
+        } else {
+            copy($src, $dst) or fail("cannot copy $src -> $dst: $!");
+            chmod(-x $src ? 0755 : 0644, $dst);
+        }
+    }
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# unpatch
+# ---------------------------------------------------------------------------
+
+if ($unpatch) {
+    info("removing pve-nas-mount");
+
+    if (-f $INDEX_TPL) {
+        my $content = read_file($INDEX_TPL) // '';
+        my $changed = 0;
+        while ($content =~
+            s/^[ \t]*<script[^\n]*\/pve2\/js\/pve-nas\.js[^\n]*<\/script>[ \t]*\Q$JS_MARKER\E\n//m)
+        {
+            $changed = 1;
+        }
+        $changed = 1 if ($content =~ s/[ \t]*\Q$JS_MARKER\E\n?//g);
+        if ($changed) {
+            backup_file($INDEX_TPL);
+            write_file_atomic($INDEX_TPL, $content, 0644);
+            info("removed script tag from $INDEX_TPL");
+        }
+    }
+    unlink($JS_DST);
+    unlink("$PERL_VENDOR/NasMount.pm");
+    unlink("$PERL_VENDOR/NasMount/LXC.pm");
+    rmdir("$PERL_VENDOR/NasMount");
+    unlink("$PERL_VENDOR/API2/NasMount.pm");
+    unlink("$SBIN/pve-nas");
+    unlink("$SBIN/pve-nas-patch");
+    unlink("$SYSTEMD/pve-nas-reconcile.service");
+    unlink("$SYSTEMD/pve-nas-reconcile.timer");
+    unlink("$SYSTEMD/pve-nas-patch.service");
+    unlink("$SYSTEMD/pve-nas-patch.path");
+    if (-f $BOOTSTRAP_DST) {
+        my $boot = read_file($BOOTSTRAP_DST) // '';
+        if ($boot =~ /pve-nas-mount/) {
+            unlink($BOOTSTRAP_DST);
+            info("removed bootstrap $BOOTSTRAP_DST");
+        }
+    }
+    if (!$PREFIX) {
+        run('systemctl', 'disable', '--now', 'pve-nas-reconcile.timer');
+        run('systemctl', 'disable', '--now', 'pve-nas-patch.path');
+        run('systemctl', 'daemon-reload');
+    }
+    info("unpatched (mount definitions in /etc/pve/priv/nas-mounts.json are kept)");
+    exit(0);
+}
+
+# ---------------------------------------------------------------------------
+# install / re-apply
 # ---------------------------------------------------------------------------
 
 info("using perl sitelib: $SITELIB");
 
-my $srcroot = $ENV{PVE_NAS_SRC} // (dirname(__FILE__) . '/..');
+# locate the source tree (repo checkout or an earlier installation)
+my $srcroot = $ENV{PVE_NAS_SRC};
+if (!$srcroot) {
+    my $guess = dirname(__FILE__) . '/..';
+    $srcroot = $guess if -d "$guess/backend";
+}
+if (!$srcroot && -d "$LIBDIR/backend") {
+    $srcroot = $LIBDIR;
+}
+fail("cannot locate source tree (set PVE_NAS_SRC)") if !$srcroot || !-d "$srcroot/backend";
+
+# copy the tree into /usr/local/lib/pve-nas so the installed pve-nas-patch
+# can re-apply itself after upgrades
+if (!$PREFIX && $srcroot ne $LIBDIR) {
+    for my $dir (qw(backend frontend sbin systemd patch)) {
+        copy_tree("$srcroot/$dir", "$LIBDIR/$dir") if -d "$srcroot/$dir";
+    }
+    $srcroot = $LIBDIR;
+    info("source tree copied to $LIBDIR");
+}
 
 # 1. backend modules (plain new files, never touched by pve-manager)
 for my $mod (qw(NasMount.pm NasMount/LXC.pm API2/NasMount.pm)) {
@@ -106,26 +230,49 @@ for my $mod (qw(NasMount.pm NasMount/LXC.pm API2/NasMount.pm)) {
     install_file($src, $dst, 0644);
 }
 
-# 2. CLI
+# 2. CLI and helper scripts
 install_file("$srcroot/sbin/pve-nas", "$SBIN/pve-nas", 0755);
+install_file("$srcroot/patch/pve-nas-patch", "$SBIN/pve-nas-patch", 0755);
 
-# 3. systemd timer for automatic retries
-for my $unit (qw(pve-nas-reconcile.service pve-nas-reconcile.timer)) {
+# 3. systemd units (retry timer, patch path watcher)
+for my $unit (
+    qw(pve-nas-reconcile.service pve-nas-reconcile.timer pve-nas-patch.service pve-nas-patch.path))
+{
     install_file("$srcroot/systemd/$unit", "$SYSTEMD/$unit", 0644);
 }
 
 # 4. API bootstrap into sitelib (shadows /usr/share/perl5/PVE/API2.pm, which
 #    stays untouched, so pve-manager upgrades cannot remove the registration)
-my $bootstrap_dst = "$SITELIB/PVE/API2.pm";
 my $bootstrap_src = "$srcroot/backend/bootstrap/PVE/API2.pm";
 {
     my ($ok, $out) = perl_syntax_ok($bootstrap_src);
     fail("syntax check failed for $bootstrap_src:\n$out") if !$ok;
 }
-backup_file($bootstrap_dst);
-install_file($bootstrap_src, $bootstrap_dst, 0644);
+backup_file($BOOTSTRAP_DST);
+install_file($bootstrap_src, $BOOTSTRAP_DST, 0644);
 
-# 5. validate that the registration really works before restarting anything
+# 5. frontend JS and script tag in index.html.tpl
+install_file("$srcroot/frontend/pve-nas.js", $JS_DST, 0644);
+if (-f $INDEX_TPL) {
+    my $content = read_file($INDEX_TPL);
+    fail("cannot read $INDEX_TPL") if !defined $content;
+    if ($content =~ /\/pve2\/js\/pve-nas\.js/) {
+        info("$INDEX_TPL already patched");
+    } else {
+        my $count = ($content =~
+            s/^([ \t]*<script[^\n]*pvemanagerlib\.js[^\n]*<\/script>[ \t]*)$/$1\n    $JS_TAG$JS_MARKER/m);
+        if ($count != 1) {
+            fail("cannot find the pvemanagerlib.js script tag in $INDEX_TPL");
+        }
+        backup_file($INDEX_TPL);
+        write_file_atomic($INDEX_TPL, $content, 0644);
+        info("patched $INDEX_TPL (inserted pve-nas.js script tag)");
+    }
+} else {
+    info("warning: $INDEX_TPL not found, frontend script tag not installed");
+}
+
+# 6. validate that the registration really works before restarting anything
 {
     my $check = <<'PERL';
 use strict;
@@ -137,17 +284,32 @@ print "API registration OK\n";
 PERL
     my ($rc, $out) = capture($^X, '-e', $check);
     if ($rc != 0) {
-        my $bak = "$BACKUP_DIR";
-        unlink($bootstrap_dst);
+        unlink($BOOTSTRAP_DST);
         fail("API registration self-check failed, bootstrap removed:\n$out");
     }
     info("self-check: " . ($out =~ s/\s+$//r));
 }
 
-# 6. restart API services, enable timer
+# 6b. warn if the frontend anchors are missing in the installed GUI code
+if (-f "$MANAGER_DIR/js/pvemanagerlib.js") {
+    my $lib = read_file("$MANAGER_DIR/js/pvemanagerlib.js") // '';
+    my @missing;
+    push @missing, "PVE.node.Config" if $lib !~ /Ext\.define\('PVE\.node\.Config'/;
+    push @missing, "PVE.lxc.RessourceView" if $lib !~ /Ext\.define\('PVE\.lxc\.RessourceView'/;
+    push @missing, "PVE.panel.Config.insertNodes" if $lib !~ /insertNodes\s*:\s*function/;
+    if (@missing) {
+        info("WARNING: frontend anchors missing in pvemanagerlib.js: " . join(', ', @missing));
+        info("WARNING: the GUI integration may not work with this pve-manager version");
+    } else {
+        info("frontend anchors OK");
+    }
+}
+
+# 7. restart API services, enable timers
 if (!$PREFIX) {
     run('systemctl', 'daemon-reload');
     run('systemctl', 'enable', '--now', 'pve-nas-reconcile.timer');
+    run('systemctl', 'enable', '--now', 'pve-nas-patch.path');
     if (!$no_restart) {
         run('systemctl', 'restart', 'pvedaemon', 'pveproxy');
         sleep(2);
@@ -155,7 +317,7 @@ if (!$PREFIX) {
         info("skipping service restart (--no-restart)");
     }
 
-    # 7. end to end check through the real PVE API stack
+    # 8. end to end check through the real PVE API stack
     chomp(my $node = `hostname -s`);
     my ($rc, $out) = capture('pvesh', 'get', "/nas/$node/mounts", '--output-format', 'json');
     chomp $out;
@@ -171,18 +333,21 @@ __END__
 
 =head1 NAME
 
-pve-nas-patch - install/re-apply the pve-nas-mount backend
+pve-nas-patch - install / re-apply / remove the pve-nas-mount plugin
 
 =head1 SYNOPSIS
 
-  pve-nas-patch            # install or re-apply (idempotent)
+  pve-nas-patch [--no-restart] [--quiet]
+  pve-nas-patch --unpatch [--quiet]
 
 =head1 DESCRIPTION
 
-Installs the backend Perl modules, the CLI and the retry timer, places the
-API registration bootstrap into perl's sitelib and verifies the result.
+Installs the backend Perl modules, the CLI, the frontend JS and the systemd
+units, inserts a single script tag into index.html.tpl and verifies the
+result. Re-run it any time; it is idempotent.
 
-Nothing below /usr/share/perl5 is modified, so upgrading pve-manager cannot
-remove the plugin registration. Re-run this script any time.
+Nothing below /usr/share/perl5 or /usr/share/pve-manager/js (except the
+marked script tag in index.html.tpl) is modified, so upgrading pve-manager
+cannot permanently remove the plugin.
 
 =cut

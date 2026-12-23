@@ -1,0 +1,9 @@
+[Unit]
+Description=pve-nas-mount: re-apply plugin files when pve-manager replaces them
+
+[Path]
+PathChanged=/usr/share/pve-manager/index.html.tpl
+PathChanged=/usr/share/pve-manager/js/pvemanagerlib.js
+
+[Install]
+WantedBy=paths.target
