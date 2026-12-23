@@ -226,7 +226,7 @@ like($PVE::Tools::FILES{$FSTAB}, qr{# >>> pve-nas-plugin: nas >>>}, 'create: fst
 like($PVE::Tools::FILES{$FSTAB}, qr{^11\.11\.11\.9:/nas-nfs  /mnt/nas  nfs}m, 'create: pre-existing entries kept');
 ok(exists $PVE::Tools::FILES{$CFG}, 'create: config file written');
 my $calls = calls_since(0);
-ok(called_with($calls, qr/^findmnt --verify --tab-file/), 'create: findmnt --verify ran');
+ok(called_with($calls, qr/^findmnt --verify --verbose --tab-file/), 'create: findmnt --verify ran');
 ok(called_with($calls, qr/^systemctl daemon-reload$/), 'create: daemon-reload ran');
 ok(called_with($calls, qr/^mount \/mnt\/data$/), 'create: mount ran');
 
@@ -366,6 +366,40 @@ unlike($PVE::Tools::FILES{$FSTAB}, qr{/mnt/doc cifs}, 'type switch: fstab entry 
 
 PVE::NasMount::unmount_mount('smb-doc');
 PVE::NasMount::delete_mount('smb-doc');
+# ---- cifs: anonymous guest and empty password ---------------------------------
+
+$r = PVE::NasMount::update_mount('smb-guest', {
+    type   => 'cifs',
+    server => '11.11.11.9',
+    share  => 'isos',
+    target => '/mnt/isos',
+});
+is($r->{mounted}, 1, 'cifs guest: mounted');
+like(
+    $PVE::Tools::FILES{$FSTAB},
+    qr{^//11\.11\.11\.9/isos /mnt/isos cifs guest,vers=3\.1\.1}m,
+    'cifs guest: uses guest option instead of a credential file',
+);
+ok(!exists $PVE::Tools::FILES{'/etc/nas-credentials/smb-guest.cred'}, 'cifs guest: no credential file written');
+PVE::NasMount::unmount_mount('smb-guest');
+PVE::NasMount::delete_mount('smb-guest');
+
+$r = PVE::NasMount::update_mount('smb-nopw', {
+    type     => 'cifs',
+    server   => '11.11.11.9',
+    share    => 'isos',
+    target   => '/mnt/isos2',
+    username => 'guest',
+});
+is($r->{mounted}, 1, 'cifs without password: mounted');
+is(
+    $PVE::Tools::FILES{'/etc/nas-credentials/smb-nopw.cred'},
+    "username = guest\npassword = \n",
+    'cifs without password: empty password line written (avoids prompting)',
+);
+PVE::NasMount::unmount_mount('smb-nopw');
+PVE::NasMount::delete_mount('smb-nopw');
+
 
 # ===========================================================================
 # M2: LXC bind mount points

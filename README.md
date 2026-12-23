@@ -124,3 +124,25 @@ perl t/unit-test.pl
 ## 许可证
 
 AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
+
+## 实测记录（PVE 9.2.2 测试节点）
+
+M1 + M2 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 验证：
+
+- `pve-nas-patch --no-restart`：安装、API 注册自检、`pvesh get /nas/pve/mounts` 自检全部通过
+- `pvesh` 与真实 HTTPS（pveproxy + CSRF）两条路径都验证了：`GET/POST/PUT/DELETE /mounts`、`mount`、`unmount`、`discover`（NFS 与 SMB）、`test`、`reconcile`
+- NFS：创建 → 写入 `/etc/fstab` 托管块 → 挂载 nfs4 → 列表显示挂载状态与容量 → 改导出路径 → 卸载 → 删除，全程通过
+- SMB：`smbclient -L` 探测到共享列表；`username=guest` 空密码与匿名（`guest` 选项）两种挂载都被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示
+- LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
+- `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
+
+实测中修掉的三个坑（已在代码里）：
+
+1. **`protected => 1`**：pveproxy 的 worker 以 `www-data` 运行，写 `/etc/fstab`、`/var/backups` 等 root 文件会 `Permission denied`。PVE 的机制是给需要 root 的 API 方法加 `protected => 1`，pveproxy 会自动把请求转发给本地 root 的 pvedaemon 执行。所有插件接口都已加上。
+2. **`perl -T` 污点模式**：pvedaemon/pveproxy 带 `-T`，从配置文件读出的字符串是"污点"数据，传给 `exec` 会报 `Insecure dependency in exec`。`load_config`/`load_state` 统一做去污点处理，`run_cmd` 的参数也再兜一层。
+3. **`PVE::Tools::run_command` 的 outfunc 逐行回调、不带换行符**：`showmount -e` 曾因此解析出空列表；`run_cmd` 现在每行补 `\n`，并改用 `eval` 而不是 `noerr` 以便拿到真实错误文本（`exit code 1`、`got signal`、超时等）。
+
+另外两个环境相关的注意点（非插件问题）：
+
+- NAS 的 `showmount -e` 列出的 `/export`、`/export/nas-nfs`、`/export/nvr` 只在 **NFSv3** 可挂；**NFSv4.2** 能挂的是 `/nas-nfs`、`/nvr`（即旧 fstab 里用的名字）。显式 `vers=4.2` 挂 `/export/nas-nfs` 会被服务端回 `No such file or directory`。界面上的"探测"列表只是服务器声明，保存前建议点"测试"。
+- 修改后端 Perl 模块后需 `systemctl restart pvedaemon pveproxy` 才生效（新建的 pveproxy worker 会重新加载模块）。

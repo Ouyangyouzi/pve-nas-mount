@@ -61,32 +61,58 @@ sub now {
     return int(Time::HiRes::time());
 }
 
-# run an external command without a shell; never dies on non-zero exit code
-# returns ($exit_code, $stdout, $stderr)
+# remove taint from data read out of the config or state file
+# (pvedaemon and pveproxy run perl with -T)
+sub untaint_data {
+    my ($v) = @_;
+    return $v if !defined($v);
+
+    my $ref = ref($v);
+    if ($ref eq 'HASH') {
+        $v->{$_} = untaint_data($v->{$_}) for keys %$v;
+        return $v;
+    }
+    if ($ref eq 'ARRAY') {
+        return [ map { untaint_data($_) } @$v ];
+    }
+    return $v if $ref;
+
+    my ($res) = ($v =~ /^(.*)$/s);
+    return 0 + $res if $res =~ /^-?\d+$/;
+    return $res;
+}
+
+# run an external command without a shell; never dies on failure
+# returns ($exit_code, $stdout, $stderr); exit_code is 0 on success, 255 on error
 sub run_cmd {
     my ($timeout, @cmd) = @_;
 
+    # exec with tainted arguments dies under -T
+    @cmd = map { my ($a) = (($_ // '') =~ /^(.*)$/s); $a } @cmd;
+
     my ($out, $err) = ('', '');
-    my $rc;
     my $ok = eval {
-        $rc = PVE::Tools::run_command(
+        PVE::Tools::run_command(
             \@cmd,
-            outfunc => sub { $out .= $_[0] if defined($_[0]) },
-            errfunc => sub { $err .= $_[0] if defined($_[0]) },
-            noerr   => 1,
+            # PVE::Tools delivers output line by line without the newline
+            outfunc => sub { $out .= $_[0] . "\n" if defined($_[0]) },
+            errfunc => sub { $err .= $_[0] . "\n" if defined($_[0]) },
             timeout => $timeout,
         );
         1;
     };
+    $out =~ s/\s+$//;
+    $err =~ s/\s+$//;
     if (!$ok) {
         my $e = $@ || "unknown error\n";
         $e =~ s/\s+$//;
-        return (255, $out, $err . $e);
+        $e =~ s/^command '.*?' failed: //s;
+        if (!length($err) || $e =~ m/signal|timeout|failed to execute/i) {
+            $err = length($err) ? "$err\n$e" : $e;
+        }
+        return (255, $out, $err);
     }
-    $rc = 0 if !defined($rc);
-    $out =~ s/\s+$//;
-    $err =~ s/\s+$//;
-    return ($rc, $out, $err);
+    return (0, $out, $err);
 }
 
 sub unescape_mount_path {
@@ -116,7 +142,7 @@ sub load_config {
     die "无法解析配置文件 $CONFIG_FILE: $@\n" if $@;
     die "配置文件 $CONFIG_FILE 格式错误（顶层必须是对象）\n" if ref($decoded) ne 'HASH';
 
-    $cfg = $decoded;
+    $cfg = untaint_data($decoded);
     $cfg->{mounts} = {} if ref($cfg->{mounts}) ne 'HASH';
     $cfg->{version} = 1 if !defined($cfg->{version});
     return $cfg;
@@ -141,7 +167,7 @@ sub load_state {
     return $state if $@ || !defined($data) || $data !~ /\S/;
 
     my $decoded = eval { JSON::decode_json($data) };
-    $state = $decoded if !$@ && ref($decoded) eq 'HASH';
+    $state = untaint_data($decoded) if !$@ && ref($decoded) eq 'HASH';
     return $state;
 }
 
@@ -358,7 +384,14 @@ sub mount_options_string {
         push @opts, $opt;
     };
 
-    $push->("credentials=" . cred_path($id)) if $def->{type} eq 'cifs';
+    if ($def->{type} eq 'cifs') {
+        if ((defined($def->{username}) && length($def->{username})) || defined($def->{password})) {
+            $push->("credentials=" . cred_path($id));
+        } else {
+            # anonymous share, avoid mount.cifs prompting for a password
+            $push->('guest');
+        }
+    }
 
     for my $p (split(/,/, ($def->{options} // ''))) {
         next if !length($p);
@@ -458,12 +491,19 @@ sub apply_fstab {
     my $ts = strftime('%Y%m%d-%H%M%S', localtime);
     PVE::Tools::file_set_contents("$BACKUP_DIR/fstab.$ts.bak", $old, 0600);
 
+    # targets must exist before validation, findmnt --verify requires them
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+        next if ($def->{enabled} // 1) == 0;
+        ensure_target_dir($def->{target});
+    }
+
     my $tmp = "/tmp/.pve-nas-fstab.$$";
     PVE::Tools::file_set_contents($tmp, $new, 0644);
-    my ($rc, $out, $err) = run_cmd(15, 'findmnt', '--verify', '--tab-file', $tmp);
+    my ($rc, $out, $err) = run_cmd(15, 'findmnt', '--verify', '--verbose', '--tab-file', $tmp);
     unlink $tmp;
     if ($rc != 0) {
-        my $msg = $err || $out || "exit $rc";
+        my $msg = join("\n", grep { length } ($err, $out)) || "exit $rc";
         die "fstab 校验失败，未写入任何修改：\n$msg\n";
     }
 
@@ -486,12 +526,17 @@ sub apply_credentials {
     for my $id (sort keys %{ $cfg->{mounts} }) {
         my $def = $cfg->{mounts}{$id};
         next if $def->{type} ne 'cifs';
+        next if !defined($def->{username}) || !length($def->{username});
 
         $want{"$id.cred"} = 1;
         my $content = '';
-        $content .= "username = $def->{username}\n" if defined($def->{username}) && length($def->{username});
-        $content .= "password = $def->{password}\n" if defined($def->{password});
-        $content .= "domain = $def->{domain}\n" if defined($def->{domain}) && length($def->{domain});
+        if (defined($def->{username}) && length($def->{username})) {
+            $content .= "username = $def->{username}\n";
+            # always write a password line, otherwise mount.cifs prompts for one
+            my $pw = defined($def->{password}) ? $def->{password} : '';
+            $content .= "password = $pw\n";
+            $content .= "domain = $def->{domain}\n" if defined($def->{domain}) && length($def->{domain});
+        }
 
         my $file = cred_path($id);
         PVE::Tools::file_set_contents($file, $content, 0600);

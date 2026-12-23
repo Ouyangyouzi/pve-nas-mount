@@ -87,6 +87,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts',
     method      => 'GET',
     description => "List configured NFS/SMB mounts, including runtime state.",
+    protected   => 1,
     permissions => $READ_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -104,6 +105,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts',
     method      => 'POST',
     description => "Create a NFS/SMB mount definition, write it to /etc/fstab and mount it.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -128,6 +130,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts/{id}',
     method      => 'PUT',
     description => "Update a NFS/SMB mount definition and apply the change.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -152,6 +155,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts/{id}',
     method      => 'DELETE',
     description => "Remove a NFS/SMB mount definition (must be unmounted first).",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -169,6 +173,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts/{id}/mount',
     method      => 'POST',
     description => "Mount a configured entry now (also clears a previous manual unmount / pause).",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -186,6 +191,7 @@ __PACKAGE__->register_method({
     path        => '{node}/mounts/{id}/unmount',
     method      => 'POST',
     description => "Unmount a managed entry now and pause automatic retries until it is mounted again.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -203,6 +209,7 @@ __PACKAGE__->register_method({
     path        => '{node}/discover',
     method      => 'POST',
     description => "List NFS exports or SMB shares available on a server.",
+    protected   => 1,
     permissions => $READ_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -243,6 +250,7 @@ __PACKAGE__->register_method({
     path        => '{node}/test',
     method      => 'POST',
     description => "Test connectivity and credentials without changing the configuration.",
+    protected   => 1,
     permissions => $READ_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -298,6 +306,7 @@ __PACKAGE__->register_method({
     path        => '{node}/reconcile',
     method      => 'POST',
     description => "Run one automatic retry pass for all enabled mounts now.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -316,6 +325,7 @@ __PACKAGE__->register_method({
     path        => '{node}/lxc/{vmid}/mountpoints',
     method      => 'GET',
     description => "List mount points of a container, marking those backed by a managed NAS mount.",
+    protected   => 1,
     permissions => $READ_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -333,6 +343,7 @@ __PACKAGE__->register_method({
     path        => '{node}/lxc/{vmid}/mountpoints',
     method      => 'POST',
     description => "Add or replace a bind mount point (mpN) that maps a host path (or managed NAS mount) into a container.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,
@@ -369,6 +380,7 @@ __PACKAGE__->register_method({
     path        => '{node}/lxc/{vmid}/mountpoints/{mp}',
     method      => 'DELETE',
     description => "Remove a mount point (mpN) from a container.",
+    protected   => 1,
     permissions => $WRITE_PERM,
     parameters  => {
         additionalProperties => 0,

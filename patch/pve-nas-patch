@@ -31,6 +31,12 @@ my $SITELIB = $ENV{PVE_NAS_SITELIB} // $Config{sitelib};
 $SITELIB = $PREFIX . $SITELIB if $PREFIX && $SITELIB !~ m{^\Q$PREFIX\E};
 
 my $quiet = 0;
+my $no_restart = 0;
+
+for my $arg (@ARGV) {
+    $quiet = 1 if $arg eq '--quiet';
+    $no_restart = 1 if $arg eq '--no-restart';
+}
 
 sub info { print "pve-nas-patch: $_[0]\n" if !$quiet; }
 sub fail { die "pve-nas-patch: ERROR: $_[0]\n"; }
@@ -125,7 +131,7 @@ install_file($bootstrap_src, $bootstrap_dst, 0644);
 use strict;
 use warnings;
 use PVE::API2;
-my @subs = map { $_->{subclass} // '' } @{ [ PVE::API2->method_attributes() ] };
+my @subs = map { $_->{subclass} // '' } @{ PVE::API2->method_attributes() };
 die "NasMount subclass not registered\n" if !grep { $_ eq 'PVE::API2::NasMount' } @subs;
 print "API registration OK\n";
 PERL
@@ -142,8 +148,12 @@ PERL
 if (!$PREFIX) {
     run('systemctl', 'daemon-reload');
     run('systemctl', 'enable', '--now', 'pve-nas-reconcile.timer');
-    run('systemctl', 'restart', 'pvedaemon', 'pveproxy');
-    sleep(2);
+    if (!$no_restart) {
+        run('systemctl', 'restart', 'pvedaemon', 'pveproxy');
+        sleep(2);
+    } else {
+        info("skipping service restart (--no-restart)");
+    }
 
     # 7. end to end check through the real PVE API stack
     chomp(my $node = `hostname -s`);

@@ -28,7 +28,9 @@ sub run_command {
     my ($cmd, %param) = @_;
     push @CALLS, [@$cmd];
     die "stub run_command: no RUN_HOOK configured (cmd: @$cmd)\n" if !$RUN_HOOK;
-    return $RUN_HOOK->($cmd, %param);
+    my $rc = $RUN_HOOK->($cmd, %param);
+    die "command '@$cmd' failed: exit code $rc\n" if $rc;
+    return 0;
 }
 
 1;
