@@ -2,7 +2,7 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，168 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.0.0）。
+> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，206 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.1.0）。
 
 ## 安装
 
@@ -28,6 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/inst
 
 - 任意修改 NFS 的服务器 / 导出路径，SMB 的服务器 / 共享名，挂载目录，挂载参数
 - **可同时挂载多个 NFS 和多个 SMB**，服务器 IP 可以各不相同：每条挂载有独立的 ID、服务器、共享/导出、主机挂载目录、SMB 凭据、重试规则和可选 PVE 存储
+- **虚拟机（QEMU）Virtiofs 共享**：在虚拟机「硬件 → 新增 → 挂载 NAS 到虚拟机（NFS / SMB → Virtiofs）」里选一条已挂载的 NAS（或现场新建 NFS/SMB 挂载），插件自动在 `/etc/pve/mapping/directory.cfg` 建目录映射 `nas-<id>` 并给虚拟机加上 `virtiofsN: dirid=nas-<id>`，Linux 虚拟机内 `mount -t virtiofs nas-<id> /mnt/<id>` 即可直接读写 NAS 目录；运行中的虚拟机会写入 pending 并提示重启，已共享过同一挂载时自动识别不重复添加，最多 10 个 Virtiofs 设备
 - **注册为 PVE 存储**：每条挂载可勾选「PVE 存储」，自动在 `/etc/pve/storage.cfg` 写入对应的 `dir` 存储（可选内容类型：备份 / ISO / 容器模板 / 磁盘映像 / 容器根目录 / 片段 / 导入，可设共享），数据中心 → 存储 里直接可见可用；修改挂载目录、存储 ID 或关闭开关时自动同步，删除挂载时一并清理（只删插件自己建的条目）
 - SMB 直接填用户名密码，保存前可点"测试认证"验证
 - 添加时自动探测服务器上的导出路径（`showmount -e`）或共享（`smbclient -L`）
@@ -46,6 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/inst
 - **节点视图 → 磁盘 → NAS 挂载**：列表显示每个挂载的 ID、类型、服务器、导出/共享、主机目录、状态、使用量、PVE 存储；工具栏上有「新增 NFS 挂载」「新增 SMB 挂载」「刷新」「挂载」「卸载」「编辑」「删除」。可以无限添加多条，NFS 和 SMB 混用、指向不同 IP 都可以。
 - **数据中心 → 存储 → 新增 → 「NAS 挂载：SMB / NFS（注册为 PVE 存储）」**：从 PVE 存储入口直接创建插件挂载，对话框里默认勾选「PVE 存储」，保存后挂载和 PVE 存储一起建好，列表自动刷新。
 - **新增 / 编辑挂载对话框**：填服务器、导出路径或 SMB 共享、用户名 / 密码（SMB）、主机挂载目录、挂载参数，以及 `_netdev` / `nofail` / 自动挂载 / 自动重试（间隔、最大次数）；底部是「PVE 存储」区（存储 ID、是否共享、存储内容类型）。点**「扫描共享」**会列出服务器上的 NFS 导出或 SMB 共享（下拉可选），点**「测试连接」**在保存前验证。
+- **虚拟机视图 → 硬件 → 新增 → 挂载 NAS 到虚拟机（NFS / SMB → Virtiofs）**：下拉选已挂载的 NAS（或点对话框里的「新建 NFS 挂载…」「新建 SMB 挂载…」现场创建），可选缓存策略（auto / always / metadata / never）和 direct-io，对话框里直接显示虚拟机内挂载命令；保存后自动创建 PVE 目录映射 `nas-<id>` 并给虚拟机添加 `virtiofsN`，虚拟机运行中则写入 pending 并询问是否重启。Linux 虚拟机内执行 `mount -t virtiofs nas-<id> /mnt/<id>` 即可访问（需要内核含 virtiofs 驱动，5.4+ 常见发行版自带；Windows 需 virtio-win 驱动）。
 - **容器视图 → 资源 → 新增 → 挂载 NAS 到容器（NFS / SMB）**：下拉选择已配置的 NAS 挂载（或直接点对话框里的「新建 NFS 挂载…」「新建 SMB 挂载…」现场创建），填容器内路径和可选的 `mpN`，保存即写入容器的挂载点并自动生成 `RequiresMountsFor` 依赖；容器正在运行时提示是否立即重启。
 - **新增 → 编辑挂载点（NAS / 绑定路径）**：修改已有绑定挂载点的容器内路径、只读、备份。
 - 界面为中文 / 英文双语（跟随 PVE 语言自动切换）。
@@ -57,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/Ouyangyouzi/pve-nas-mount/main/inst
 | `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | **dpkg trigger**（`interest-noawait /usr/share/pve-manager/index.html.tpl`、`js/pvemanagerlib.js`、`/usr/share/perl5/PVE/API2.pm`、`/usr/bin/perl`）在升级结束时自动运行 `pve-nas-patch --repair` 重插 `<script src="/pve2/js/pve-nas.js?ver=...">`；**systemd path unit** 作为第二道保险，监听这些文件变化后同样自动重打 |
 | `/usr/share/perl5/PVE/API2.pm` | 被覆盖 | **完全不修改**。API 注册写在 perl sitelib 的 `PVE/API2.pm` 引导文件里，它先加载原版再追加注册；perl 大版本升级导致 sitelib 路径变化时，触发器/`--repair` 会按当前 `$Config{sitelib}` 重新安装引导文件 |
 | `/usr/share/perl5/PVE/NasMount.pm` 等新文件、`/usr/share/pve-manager/js/pve-nas.js`、systemd 单元 | 不受影响 | 由 `.deb` 拥有，不属于任何 PVE 包 |
-| `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/pve/storage.cfg` 里的存储、`pve-container@*.d/` | 不受影响 | 插件自己的数据 |
+| `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/pve/storage.cfg` 里的存储、`pve-container@*.d/`、`/etc/pve/mapping/directory.cfg` 里的目录映射、虚拟机配置里的 `virtiofsN` | 不受影响 | 插件自己的数据（都在 `/etc/pve` 或 `/etc` 中，升级 PVE 不会动） |
 
 ## 架构
 
@@ -88,6 +90,7 @@ packaging/debian/                    control 模板、postinst、prerm、postrm�
 backend/PVE/NasMount.pm              核心库（配置、fstab、凭据、重试）
 backend/PVE/NasMount/LXC.pm          LXC 挂载点（mpN）与容器启动依赖
 backend/PVE/NasMount/PVEStorage.pm   挂载注册为 PVE 存储（/etc/pve/storage.cfg）
+backend/PVE/NasMount/QEMU.pm         虚拟机 Virtiofs 共享（目录映射 + virtiofsN）
 backend/PVE/API2/NasMount.pm         REST API
 backend/bootstrap/PVE/API2.pm        安装到 perl sitelib 的引导文件（不改原版 API2.pm）
 sbin/pve-nas                         命令行工具
@@ -98,7 +101,7 @@ frontend/pve-nas.js                  前端：节点「NAS 挂载」+ 容器挂�
 ci/check-anchors.sh                  锚点检查（CI 每周抓取 pve-manager 源码核对）
 .github/workflows/anchor-check.yml   CI：单元测试 + 锚点监控 + 构建 .deb
 .github/workflows/release.yml        tag v* 时构建 .deb 并创建 GitHub Release
-t/unit-test.pl                       离线单元测试（168 项，无需 PVE 主机）
+t/unit-test.pl                       离线单元测试（206 项，无需 PVE 主机）
 ```
 
 ## REST API
@@ -119,6 +122,7 @@ t/unit-test.pl                       离线单元测试（168 项，无需 PVE �
 | GET | `/lxc/{vmid}/mountpoints` | 列出容器挂载点，标注哪些来自插件管理的挂载、源是否已挂载 |
 | POST | `/lxc/{vmid}/mountpoints` | 新增或替换 `mpN`：`id`（插件挂载点）或 `source`（主机路径）+ `target`（容器内路径）+ 可选 `mp`、`ro`、`backup` |
 | DELETE | `/lxc/{vmid}/mountpoints/{mp}` | 删除容器挂载点 |
+| POST | `/qemu/{vmid}/virtiofs` | 把插件管理的挂载共享给虚拟机（Virtiofs）：`id`（挂载点 ID）+ 可选 `cache`（`auto`/`always`/`metadata`/`never`）、`direct_io`。自动创建/复用目录映射 `nas-<id>`（`/etc/pve/mapping/directory.cfg`）并添加/更新 `virtiofsN`；已存在同一共享时返回 `already: 1`；运行中的虚拟机写入 pending 并返回 `restart_required: 1` |
 
 新建 NFS 示例：
 
@@ -163,7 +167,7 @@ pve-nas lxc del 106 mp2
 perl t/unit-test.pl
 ```
 
-用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 168 项断言（含挂载注册为 PVE 存储的创建/更新/改名/冲突/禁用/删除测试）。无需 PVE 主机。
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 206 项断言（含挂载注册为 PVE 存储的创建/更新/改名/冲突/禁用/删除测试，以及虚拟机 Virtiofs 的目录映射创建/复用/改名/pending 处理/冲突与上限测试）。无需 PVE 主机。
 
 ## 许可证
 
@@ -171,7 +175,7 @@ AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
 
 ## 实测记录（PVE 9.2.2 测试节点）
 
-M1–M4 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 与浏览器界面验证：
+M1–M5 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 与浏览器界面验证：
 
 - `pve-nas-patch --no-restart`：安装、API 注册自检、前端锚点自检、`pvesh get /nas/pve/mounts` 自检全部通过
 - `pvesh` 与真实 HTTPS（pveproxy + CSRF）两条路径都验证了：`GET/POST/PUT/DELETE /mounts`、`mount`、`unmount`、`discover`（NFS 与 SMB）、`test`、`reconcile`
@@ -191,6 +195,12 @@ M1–M4 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
   - **systemd path unit 实测**：`pve-nas-patch.path` 运行中再次删掉标签 → 约 2 秒内 `pve-nas-patch.service` 自动执行 `--repair`，标签恢复
   - `dpkg --remove pve-nas-mount`：prerm 清理 sitelib bootstrap 与脚本标签，包文件移除；`/etc/pve/priv/nas-mounts.json`、`/etc/nas-credentials/`、fstab 托管块、`/etc/pve/storage.cfg` 里的存储条目均保留
   - 用 GitHub Release 上的一行脚本重装：`curl -fsSL .../install.sh | bash` → 自动找到 v1.0.0、下载 `.deb`、`SHA256 checksum OK`、apt 安装（顺带修复了测试机原有的半截 dist-upgrade 依赖）、postinst 自检通过、`RC=0`
+- **虚拟机 Virtiofs（VM 101 实测，Linux 停机状态）**：
+  - 虚拟机「硬件 → 新增」菜单顶部出现「挂载 NAS 到虚拟机（NFS / SMB → Virtiofs）」（中文界面）；对话框列出 3 条已挂载 NAS，选 `smb-nvr` 后显示「虚拟机内挂载命令: mount -t virtiofs nas-smb-nvr /mnt/smb-nvr」
+  - 保存后自动生成 `/etc/pve/mapping/directory.cfg`：`nas-smb-nvr` → `map node=pve,path=/mnt/nvr`、`description pve-nas-mount: smb-nvr`；VM 101 配置写入 `virtiofs0: dirid=nas-smb-nvr`，硬件列表出现 `Virtiofs (virtiofs0) = dirid=nas-smb-nvr`
+  - 启动 VM 101 成功：QEMU 正常启动，`virtiofsd --shared-dir=/mnt/nvr --announce-submounts` 进程运行（PVE 自动为含 virtiofs 的虚拟机启用 shared memory backend）
+  - 运行中再加 `nfs-nvr`：返回 `virtiofs1`、`pending: 1`、`restart_required: 1`，`[PENDING]` 写入 `virtiofs1: dirid=nas-nfs-nvr,cache=always`，运行中的虚拟机当前配置不变；`pvesh set /nodes/pve/qemu/101/config --revert virtiofs1` 可撤销待生效项；重复添加同一挂载返回 `already: 1` 不重复建设备
+  - 测试后已撤销 `virtiofs1` 待生效项并删除测试用的 `nas-nfs-nvr` 映射，VM 101 恢复停止状态、保留 `virtiofs0` 共享；映射与 VM 配置均按节点列保留其它节点的映射条目
 - **真实重启测试**（v1.0.0，2026-12-24 00:56，CT 100 运行中 + 3 条挂载全部在线）：
   - 00:56:38 发出重启；关机日志 00:56:41 开始：`/mnt/isos`、`/mnt/nfs-nvr` 立即卸载 → 00:56:48 CT 100 正常停止（4 秒）→ 同一秒 `/mnt/nvr` 卸载（`RequiresMountsFor=/mnt/nvr` 生效，容器先停、挂载后卸）→ 00:57:00 到达 `reboot.target`、`Journal stopped`。**关机全程约 22 秒，没有任何 stop job 超时、没有卡在关机界面**；只有 pvestatd 在卸载后打了三行 `unable to activate storage ... not mounted`（因为 `is_mountpoint=1`，属正常保护，避免往底层目录写数据）
   - 00:57:14 新系统启动（`Startup finished in 2.7s (kernel) + 21.8s (userspace) = 24.5s`）；00:57:24 `pve-nas-reconcile.timer` 与 `pve-nas-patch.path` 已启动；00:57:30 `smb-nvr`、`smb-isos` 自动挂载，00:57:33 `nfs-nvr` 自动挂载，00:57:34 pveproxy 就绪

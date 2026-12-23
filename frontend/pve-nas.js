@@ -118,6 +118,25 @@
         'Mount an NFS/SMB share with the pve-nas-mount plugin and register it as a PVE Directory storage':
             '用 pve-nas-mount 插件挂载 NFS / SMB，并自动注册为 PVE 目录存储',
         'Datastore.Allocate permission required': '需要 Datastore.Allocate 权限',
+        'Mount NAS to VM (NFS / SMB, Virtiofs)': '挂载 NAS 到虚拟机（NFS / SMB → Virtiofs）',
+        'Share NAS mount with VM {0} (Virtiofs)': '把 NAS 挂载共享给虚拟机 {0}（Virtiofs）',
+        'Virtiofs shared directory': 'Virtiofs 共享目录（NAS 挂载）',
+        'Cache mode': '缓存策略',
+        'Automatic (auto)': '自动 (auto)',
+        'Always (always)': '总是 (always)',
+        'Metadata only (metadata)': '仅元数据 (metadata)',
+        'Never (never)': '不缓存 (never)',
+        'Direct I/O': '直接 IO',
+        'honor O_DIRECT from guest applications': '遵循虚拟机内的 O_DIRECT 标志',
+        'Guest mount command': '虚拟机内挂载命令',
+        'Select a mount first': '请先选择要共享的 NAS 挂载',
+        'No NAS mounts available - create one below': '还没有可用的 NAS 挂载，请点下方按钮新建',
+        'This mount is already shared with the VM as {0} (tag {1})':
+            '该挂载已经共享给这台虚拟机（{0}，标签 {1}）',
+        'Added as {0} (tag {1}). In the Linux VM run: mount -t virtiofs {1} /mnt/{2}':
+            '已添加为 {0}（标签 {1}）。在 Linux 虚拟机内执行: mount -t virtiofs {1} /mnt/{2}',
+        'Pending change: restart the VM to apply it. Restart now?':
+            '更改处于待生效（pending）状态，需要重启虚拟机才能生效。现在重启虚拟机吗？',
     };
 
     const IS_ZH =
@@ -1297,6 +1316,259 @@
     });
 
     // ---------------------------------------------------------------------
+    // QEMU VM: share a managed NAS mount via Virtiofs
+    // ---------------------------------------------------------------------
+
+    Ext.define('PVE.nas.QemuMountDialog', {
+        extend: 'Ext.window.Window',
+        alias: 'widget.pveNasQemuMountDialog',
+
+        width: 580,
+        modal: true,
+        resizable: false,
+        bodyPadding: 10,
+
+        nodename: undefined,
+        vmid: undefined,
+
+        initComponent: function () {
+            let me = this;
+            me.nodename = me.nodename || Proxmox.NodeName;
+
+            const mappingId = function (mountId) {
+                return 'nas-' + (mountId || '');
+            };
+
+            let sourceCombo = Ext.create('Ext.form.field.ComboBox', {
+                fieldLabel: L('Virtiofs shared directory'),
+                name: 'id',
+                editable: false,
+                forceSelection: true,
+                allowBlank: false,
+                queryMode: 'local',
+                displayField: 'label',
+                valueField: 'id',
+                emptyText: L('No NAS mounts available - create one below'),
+                store: { fields: ['id', 'label', 'target'], data: [] },
+                tpl: '<tpl for="."><div class="x-boundlist-item">{label:htmlEncode}</div></tpl>',
+            });
+
+            let cacheCombo = Ext.create('Ext.form.field.ComboBox', {
+                fieldLabel: L('Cache mode'),
+                name: 'cache',
+                editable: false,
+                forceSelection: true,
+                allowBlank: false,
+                queryMode: 'local',
+                displayField: 'text',
+                valueField: 'value',
+                value: 'auto',
+                store: {
+                    fields: ['value', 'text'],
+                    data: [
+                        { value: 'auto', text: L('Automatic (auto)') },
+                        { value: 'always', text: L('Always (always)') },
+                        { value: 'metadata', text: L('Metadata only (metadata)') },
+                        { value: 'never', text: L('Never (never)') },
+                    ],
+                },
+            });
+
+            let directIoBox = Ext.create('Ext.form.field.Checkbox', {
+                fieldLabel: L('Direct I/O'),
+                name: 'direct_io',
+                inputValue: 1,
+                uncheckedValue: 0,
+                checked: false,
+                boxLabel: L('honor O_DIRECT from guest applications'),
+            });
+
+            let hintBox = Ext.create('Ext.form.field.Display', {
+                fieldLabel: L('Guest mount command'),
+                value: '',
+            });
+
+            let updateHint = function () {
+                let id = sourceCombo.getValue();
+                if (!id) {
+                    hintBox.setValue('');
+                    return;
+                }
+                hintBox.setValue(
+                    'mount -t virtiofs ' + mappingId(id) + ' /mnt/' + id,
+                );
+            };
+            sourceCombo.on('change', updateHint);
+
+            let form = Ext.create('Ext.form.Panel', {
+                border: 0,
+                bodyStyle: 'background: transparent',
+                defaults: { anchor: '100%', labelWidth: 150 },
+                items: [sourceCombo, cacheCombo, directIoBox, hintBox],
+            });
+
+            let loadMounts = function (selectId) {
+                Proxmox.Utils.API2Request({
+                    url: API_BASE(me.nodename) + '/mounts',
+                    method: 'GET',
+                    failure: function () {},
+                    success: function (response) {
+                        let items = (response.result.data || [])
+                            .filter((m) => m.enabled)
+                            .map((m) => ({
+                                id: m.id,
+                                target: m.target,
+                                label:
+                                    m.id +
+                                    ' (' +
+                                    m.source_expected +
+                                    ' -> ' +
+                                    m.target +
+                                    (m.mounted ? '' : ', ' + stateInfo(m).text) +
+                                    ')',
+                            }));
+                        sourceCombo.getStore().loadData(items);
+                        if (selectId) {
+                            sourceCombo.setValue(selectId);
+                        }
+                        updateHint();
+                    },
+                });
+            };
+            loadMounts();
+
+            const createMount = function (type) {
+                Ext.create('PVE.nas.MountEdit', {
+                    autoShow: true,
+                    nodename: me.nodename,
+                    targetType: type,
+                    onSaved: function (params) {
+                        loadMounts(params.id);
+                    },
+                });
+            };
+
+            Ext.apply(me, {
+                title: Ext.String.format(L('Share NAS mount with VM {0} (Virtiofs)'), me.vmid),
+                items: [form],
+                buttons: [
+                    {
+                        text: L('Create NFS mount...'),
+                        iconCls: 'fa fa-plus',
+                        handler: function () {
+                            createMount('nfs');
+                        },
+                    },
+                    {
+                        text: L('Create SMB mount...'),
+                        iconCls: 'fa fa-plus',
+                        handler: function () {
+                            createMount('cifs');
+                        },
+                    },
+                    '->',
+                    {
+                        text: L('Save'),
+                        iconCls: 'fa fa-floppy-o',
+                        handler: function () {
+                            let v = form.getValues();
+                            if (!v.id) {
+                                Ext.Msg.alert(L('Error'), L('Select a mount first'));
+                                return;
+                            }
+                            Proxmox.Utils.API2Request({
+                                url:
+                                    API_BASE(me.nodename) +
+                                    '/qemu/' +
+                                    me.vmid +
+                                    '/virtiofs',
+                                method: 'POST',
+                                params: {
+                                    id: v.id,
+                                    cache: v.cache || 'auto',
+                                    direct_io: v.direct_io ? 1 : 0,
+                                },
+                                waitMsgTarget: me,
+                                failure: function (response) {
+                                    Ext.Msg.alert(L('Error'), response.htmlStatus);
+                                },
+                                success: function (response) {
+                                    let data = response.result.data || {};
+                                    let key = data.virtiofs || '';
+                                    let dirid = data.dirid || mappingId(v.id);
+                                    let msg;
+                                    if (data.already) {
+                                        msg = Ext.String.format(
+                                            L('This mount is already shared with the VM as {0} (tag {1})'),
+                                            key,
+                                            dirid,
+                                        );
+                                    } else {
+                                        msg = Ext.String.format(
+                                            L('Added as {0} (tag {1}). In the Linux VM run: mount -t virtiofs {1} /mnt/{2}'),
+                                            key,
+                                            dirid,
+                                            v.id,
+                                        );
+                                    }
+                                    if (data.restart_required) {
+                                        Ext.Msg.confirm(
+                                            L('Restart required'),
+                                            L(
+                                                'Pending change: restart the VM to apply it. Restart now?',
+                                            ),
+                                            function (btn) {
+                                                if (btn === 'yes') {
+                                                    Proxmox.Utils.API2Request({
+                                                        url:
+                                                            '/nodes/' +
+                                                            me.nodename +
+                                                            '/qemu/' +
+                                                            me.vmid +
+                                                            '/status/reboot',
+                                                        method: 'POST',
+                                                        waitMsgTarget: me,
+                                                        failure: function (resp) {
+                                                            Ext.Msg.alert(
+                                                                L('Error'),
+                                                                resp.htmlStatus,
+                                                            );
+                                                            me.close();
+                                                        },
+                                                        success: function () {
+                                                            me.close();
+                                                        },
+                                                    });
+                                                } else {
+                                                    me.close();
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        Ext.Msg.alert(L('Info'), msg, function () {
+                                            me.close();
+                                        });
+                                    }
+                                },
+                            });
+                        },
+                    },
+                    {
+                        text: L('Cancel'),
+                        handler: function () {
+                            me.close();
+                        },
+                    },
+                ],
+            });
+
+            me.callParent();
+            me.form = form;
+            me.sourceCombo = sourceCombo;
+        },
+    });
+
+    // ---------------------------------------------------------------------
     // Hooks into existing PVE views
     //
     // Plain prototype monkey-patching is used instead of Ext.define({override:})
@@ -1622,7 +1894,63 @@
         viewProto.__pvenasStoragePatched = true;
     }
 
+    function hookQemuHardware() {
+        let proto =
+            window.PVE && PVE.qemu && PVE.qemu.HardwareView && PVE.qemu.HardwareView.prototype;
+        if (!proto || proto.__pvenasQemuPatched) {
+            return;
+        }
+        let origInit = proto.initComponent;
+        if (!Ext.isFunction(origInit)) {
+            return;
+        }
+        proto.initComponent = function () {
+            let me = this;
+            let rv = origInit.apply(me, arguments);
+            try {
+                let tbar = me.getDockedItems && me.getDockedItems('toolbar[dock="top"]')[0];
+                let addBtn =
+                    tbar &&
+                    tbar.items &&
+                    tbar.items.items &&
+                    tbar.items.items.find(function (it) {
+                        return it.menu && it.menu.items && Ext.isFunction(it.menu.insert);
+                    });
+                if (addBtn && !addBtn.menu.__pvenasQemuHooked) {
+                    addBtn.menu.__pvenasQemuHooked = true;
+                    addBtn.menu.insert(0, [
+                        {
+                            text: L('Mount NAS to VM (NFS / SMB, Virtiofs)'),
+                            iconCls: 'fa fa-fw fa-hdd-o',
+                            handler: function () {
+                                let d = (me.pveSelNode && me.pveSelNode.data) || {};
+                                Ext.create('PVE.nas.QemuMountDialog', {
+                                    autoShow: true,
+                                    nodename: d.node || Proxmox.NodeName,
+                                    vmid: d.vmid,
+                                    listeners: {
+                                        destroy: function () {
+                                            if (Ext.isFunction(me.reload)) {
+                                                me.reload();
+                                            }
+                                        },
+                                    },
+                                });
+                            },
+                        },
+                        { xtype: 'menuseparator' },
+                    ]);
+                }
+            } catch (e) {
+                console.error('pve-nas: cannot extend VM hardware add menu', e);
+            }
+            return rv;
+        };
+        proto.__pvenasQemuPatched = true;
+    }
+
     hookNodeConfig();
     hookLxcResources();
     hookDcStorage();
+    hookQemuHardware();
 })();

@@ -21,6 +21,7 @@ use PVE::Tools;
 use PVE::NasMount;
 use PVE::NasMount::LXC;
 use PVE::NasMount::PVEStorage;
+use PVE::NasMount::QEMU;
 use PVE::LXC::Config;
 
 my $FSTAB = '/etc/fstab';
@@ -685,6 +686,152 @@ ok(
     'storage: invalid content type rejected',
 );
 ok(!exists $PVE_STORAGES{'bad-store'}, 'storage: rejected definition not registered');
+
+
+# ===========================================================================
+# M6: share a managed mount with a QEMU VM via Virtiofs
+# ===========================================================================
+
+my %QEMU_CONF;
+my %QEMU_RUNNING;
+my %DIR_CFG = (ids => {});
+sub json_clone {
+    my ($v) = @_;
+    return JSON->new->decode(JSON->new->encode($v));
+}
+{
+    no warnings 'redefine';
+    *PVE::NasMount::QEMU::qemu_load_config = sub {
+        my ($vmid) = @_;
+        die "Configuration file does not exist\n" if !$QEMU_CONF{$vmid};
+        my $c = json_clone($QEMU_CONF{$vmid});
+        $c->{pending} ||= {};
+        return $c;
+    };
+    *PVE::NasMount::QEMU::qemu_write_config = sub {
+        my ($vmid, $conf) = @_;
+        $QEMU_CONF{$vmid} = json_clone($conf);
+        return 1;
+    };
+    *PVE::NasMount::QEMU::qemu_running = sub {
+        my ($vmid) = @_;
+        return $QEMU_RUNNING{$vmid} ? 1 : 0;
+    };
+    *PVE::NasMount::QEMU::qemu_lock = sub {
+        my ($vmid, $code) = @_;
+        return $code->();
+    };
+    *PVE::NasMount::QEMU::dir_load_config = sub {
+        return json_clone(\%DIR_CFG);
+    };
+    *PVE::NasMount::QEMU::dir_write_config = sub {
+        my ($cfg) = @_;
+        $DIR_CFG{ids} = json_clone($cfg->{ids});
+        return 1;
+    };
+    *PVE::NasMount::QEMU::dir_lock = sub {
+        my ($code) = @_;
+        return $code->();
+    };
+    *PVE::NasMount::QEMU::dir_validate = sub {
+        my ($mid, $entry) = @_;
+        die "invalid mapping id\n" if $mid !~ /^[a-z][a-z0-9_-]+$/;
+        return { description => $entry->{description}, map => [ @{ $entry->{map} } ] };
+    };
+    *PVE::NasMount::QEMU::max_virtiofs = sub { return 10 };
+    *PVE::NasMount::QEMU::current_nodename = sub { return 'pve' };
+}
+
+$QEMU_CONF{900} = { ostype => 'l26', memory => 2048 };
+$QEMU_CONF{901} = { ostype => 'l26', memory => 2048 };
+$QEMU_RUNNING{901} = 1;
+
+PVE::NasMount::update_mount('qnas', {
+    type => 'nfs', server => '10.10.10.8', export => '/q', target => '/mnt/qnas',
+});
+PVE::NasMount::update_mount('qnas-b', {
+    type => 'nfs', server => '10.10.10.8', export => '/q2', target => '/mnt/qnas-b',
+});
+
+my $qr = PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas' });
+is($qr->{virtiofs}, 'virtiofs0', 'qemu: first virtiofs device is virtiofs0');
+is($qr->{dirid}, 'nas-qnas', 'qemu: mapping id is nas-<mount id>');
+is($qr->{target}, '/mnt/qnas', 'qemu: mapping points to the mount directory');
+is($qr->{restart_required}, 0, 'qemu: stopped VM needs no restart');
+is($QEMU_CONF{900}{virtiofs0}, 'dirid=nas-qnas', 'qemu: VM config virtiofs0 written');
+ok(exists $DIR_CFG{ids}{'nas-qnas'}, 'qemu: directory mapping created');
+is($DIR_CFG{ids}{'nas-qnas'}{map}[0], 'node=pve,path=/mnt/qnas', 'qemu: mapping path for current node');
+is($DIR_CFG{ids}{'nas-qnas'}{description}, 'pve-nas-mount: qnas', 'qemu: mapping description marks plugin ownership');
+like($qr->{guest_hint}, qr/mount -t virtiofs nas-qnas/, 'qemu: guest mount hint returned');
+
+$qr = PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas' });
+is($qr->{already}, 1, 'qemu: adding the same mount again is idempotent');
+is($qr->{virtiofs}, 'virtiofs0', 'qemu: same mount keeps its device');
+ok(!exists $QEMU_CONF{900}{virtiofs1}, 'qemu: no duplicate device created');
+
+$qr = PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas-b', cache => 'always', direct_io => 1 });
+is($qr->{virtiofs}, 'virtiofs1', 'qemu: second mount gets virtiofs1');
+is($QEMU_CONF{900}{virtiofs1}, 'dirid=nas-qnas-b,cache=always,direct-io=1', 'qemu: cache and direct-io options written');
+ok(exists $DIR_CFG{ids}{'nas-qnas-b'}, 'qemu: second mapping created');
+
+$qr = PVE::NasMount::QEMU::add_virtiofs(901, { id => 'qnas' });
+is($qr->{virtiofs}, 'virtiofs0', 'qemu: running VM gets next free device');
+is($qr->{pending}, 1, 'qemu: running VM receives pending change');
+is($qr->{restart_required}, 1, 'qemu: running VM must restart');
+is($QEMU_CONF{901}{pending}{virtiofs0}, 'dirid=nas-qnas', 'qemu: pending virtiofs written for running VM');
+ok(!exists $QEMU_CONF{901}{virtiofs0}, 'qemu: active config untouched while VM runs');
+is($QEMU_CONF{901}{ostype}, 'l26', 'qemu: other VM config values untouched');
+
+$qr = PVE::NasMount::QEMU::add_virtiofs(901, { id => 'qnas' });
+is($qr->{already}, 1, 'qemu: pending device recognised as already shared');
+is($qr->{restart_required}, 1, 'qemu: pending device still reports restart');
+
+# retargeting the mount moves the directory mapping (device entry stays)
+PVE::NasMount::update_mount('qnas-b', { target => '/mnt/qnas-b2' });
+$qr = PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas-b' });
+is($qr->{already}, 1, 'qemu: retarget keeps existing virtiofs device');
+is($DIR_CFG{ids}{'nas-qnas-b'}{map}[0], 'node=pve,path=/mnt/qnas-b2', 'qemu: mapping path follows mount target');
+
+# mapping entries for other cluster nodes are preserved
+$DIR_CFG{ids}{'nas-qnas'}{map} = ['node=other,path=/x', 'node=pve,path=/mnt/old'];
+PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas' });
+is_deeply(
+    $DIR_CFG{ids}{'nas-qnas'}{map},
+    ['node=other,path=/x', 'node=pve,path=/mnt/qnas'],
+    'qemu: other node mappings kept, current node updated',
+);
+
+# foreign mapping with the same id is never overwritten
+$DIR_CFG{ids}{'nas-qnas-b'} = { description => 'manual mapping', map => ['node=pve,path=/mnt/qnas-b2'] };
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas-b' }); },
+    'qemu: foreign directory mapping is not overwritten');
+like($@, qr/不是本插件创建/, 'qemu: conflict error names the foreign mapping');
+is($DIR_CFG{ids}{'nas-qnas-b'}{description}, 'manual mapping', 'qemu: foreign mapping untouched');
+
+# validation
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(900, { id => 'nosuch' }); }, 'qemu: unknown mount rejected');
+like($@, qr/不存在/, 'qemu: unknown mount error');
+PVE::NasMount::update_mount('qoff', {
+    type => 'nfs', server => '10.10.10.8', export => '/off', target => '/mnt/qoff', enabled => 0,
+});
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qoff' }); }, 'qemu: unmounted mount rejected');
+like($@, qr/未挂载/, 'qemu: unmounted error explains what to do');
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(900, { id => 'qnas', cache => 'bogus' }); },
+    'qemu: invalid cache mode rejected');
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(50, { id => 'qnas' }); }, 'qemu: invalid vmid rejected');
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(999, { id => 'qnas' }); }, 'qemu: unknown VM rejected');
+{
+    no warnings 'redefine';
+    *PVE::NasMount::QEMU::max_virtiofs = sub { return 2 };
+}
+# all two slots are occupied (virtiofs0 and virtiofs1) -> next new mount must fail
+$QEMU_CONF{902} = { ostype => 'l26', memory => 1024, virtiofs0 => 'dirid=other0', virtiofs1 => 'dirid=other1' };
+ok(!eval { PVE::NasMount::QEMU::add_virtiofs(902, { id => 'qnas' }); }, 'qemu: virtiofs device limit enforced');
+like($@, qr/上限/, 'qemu: limit error mentions the limit');
+{
+    no warnings 'redefine';
+    *PVE::NasMount::QEMU::max_virtiofs = sub { return 10 };
+}
 
 
 done_testing();

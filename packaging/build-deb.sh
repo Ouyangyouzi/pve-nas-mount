@@ -24,7 +24,7 @@ DEB="$OUT/${PKG}_${VERSION}_${ARCH}.deb"
 echo "==> syntax checks"
 # t/lib holds offline stubs for PVE::Tools / PVE::JSONSchema / PVE::RESTHandler /
 # PVE::LXC::Config so the syntax check also works on machines without PVE.
-for mod in NasMount.pm NasMount/LXC.pm NasMount/PVEStorage.pm API2/NasMount.pm; do
+for mod in NasMount.pm NasMount/LXC.pm NasMount/PVEStorage.pm NasMount/QEMU.pm API2/NasMount.pm; do
     perl -I"$ROOT/backend" -I"$ROOT/t/lib" -c "$ROOT/backend/PVE/$mod" >/dev/null
 done
 perl -c "$ROOT/patch/pve-nas-patch" >/dev/null
@@ -44,6 +44,7 @@ echo "==> staging files (version $VERSION)"
 install_file "$ROOT/backend/PVE/NasMount.pm"            usr/share/perl5/PVE/NasMount.pm            0644
 install_file "$ROOT/backend/PVE/NasMount/LXC.pm"        usr/share/perl5/PVE/NasMount/LXC.pm        0644
 install_file "$ROOT/backend/PVE/NasMount/PVEStorage.pm" usr/share/perl5/PVE/NasMount/PVEStorage.pm 0644
+install_file "$ROOT/backend/PVE/NasMount/QEMU.pm"       usr/share/perl5/PVE/NasMount/QEMU.pm       0644
 install_file "$ROOT/backend/PVE/API2/NasMount.pm"       usr/share/perl5/PVE/API2/NasMount.pm       0644
 
 install_file "$ROOT/sbin/pve-nas"                       usr/sbin/pve-nas                           0755

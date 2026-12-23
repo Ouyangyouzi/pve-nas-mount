@@ -14,6 +14,7 @@ use PVE::JSONSchema qw(get_standard_option);
 use PVE::RESTHandler;
 use PVE::NasMount;
 use PVE::NasMount::LXC;
+use PVE::NasMount::QEMU;
 
 use base qw(PVE::RESTHandler);
 
@@ -400,6 +401,37 @@ __PACKAGE__->register_method({
     code    => sub {
         my ($param) = @_;
         return PVE::NasMount::LXC::delete_mountpoint($param->{vmid}, $param->{mp});
+    },
+});
+
+__PACKAGE__->register_method({
+    name        => 'qemu_add_virtiofs',
+    path        => '{node}/qemu/{vmid}/virtiofs',
+    method      => 'POST',
+    description => "Share a managed NAS mount with a VM as a Virtiofs filesystem.",
+    protected   => 1,
+    permissions => $WRITE_PERM,
+    parameters  => {
+        additionalProperties => 0,
+        properties           => {
+            node      => $node_option,
+            vmid      => $vmid_option,
+            id        => { type => 'string' },
+            cache     => { type => 'string', enum => [qw(auto always metadata never)], optional => 1 },
+            direct_io => { type => 'boolean', optional => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code    => sub {
+        my ($param) = @_;
+        return PVE::NasMount::QEMU::add_virtiofs(
+            $param->{vmid},
+            {
+                id        => $param->{id},
+                cache     => $param->{cache},
+                direct_io => $param->{direct_io},
+            },
+        );
     },
 });
 

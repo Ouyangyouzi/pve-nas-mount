@@ -175,6 +175,7 @@ if ($unpatch) {
     unlink("$PERL_VENDOR/NasMount.pm");
     unlink("$PERL_VENDOR/NasMount/LXC.pm");
     unlink("$PERL_VENDOR/NasMount/PVEStorage.pm");
+    unlink("$PERL_VENDOR/NasMount/QEMU.pm");
     rmdir("$PERL_VENDOR/NasMount");
     unlink("$PERL_VENDOR/API2/NasMount.pm");
     unlink("$SBIN/pve-nas");
@@ -248,7 +249,7 @@ if ($repair) {
     }
 
     # 1. backend modules (plain new files, never touched by pve-manager)
-    for my $mod (qw(NasMount.pm NasMount/LXC.pm NasMount/PVEStorage.pm API2/NasMount.pm)) {
+    for my $mod (qw(NasMount.pm NasMount/LXC.pm NasMount/PVEStorage.pm NasMount/QEMU.pm API2/NasMount.pm)) {
         my $src = "$srcroot/backend/PVE/$mod";
         my $dst = "$PERL_VENDOR/$mod";
         my ($ok, $out) = perl_syntax_ok($src, "$srcroot/backend");

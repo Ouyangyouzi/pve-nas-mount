@@ -43,6 +43,7 @@ jobs:
                    usr/share/perl5/PVE/NasMount.pm \
                    usr/share/perl5/PVE/NasMount/LXC.pm \
                    usr/share/perl5/PVE/NasMount/PVEStorage.pm \
+                   usr/share/perl5/PVE/NasMount/QEMU.pm \
                    usr/share/perl5/PVE/API2/NasMount.pm \
                    usr/share/pve-manager/js/pve-nas.js \
                    usr/lib/pve-nas-mount/backend/bootstrap/PVE/API2.pm \

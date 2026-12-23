@@ -24,6 +24,8 @@ check www/index.html.tpl               "Ext.onReady(function() { Ext.create('PVE
 check www/manager6/dc/StorageView.js   "PVE.dc.StorageView"
 check www/manager6/dc/StorageView.js   "PVE.Utils.storageSchema"
 check www/manager6/storage/AddWizard.js "PVE.storage.AddWizard"
+check www/manager6/qemu/HardwareView.js "PVE.qemu.HardwareView"
+check www/manager6/qemu/VirtiofsEdit.js "dirid"
 
 # backend anchors
 check PVE/API2.pm "subclass => \"PVE::API2::Nodes\""
