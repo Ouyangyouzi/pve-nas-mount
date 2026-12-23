@@ -190,6 +190,13 @@ M1–M4 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
   - **dpkg trigger 实测**：删掉 `index.html.tpl` 里的插件标签模拟 pve-manager 升级覆盖 → `dpkg-trigger --no-await /usr/share/pve-manager/index.html.tpl` + `dpkg --triggers-only pve-nas-mount` → 插件标签自动恢复
   - **systemd path unit 实测**：`pve-nas-patch.path` 运行中再次删掉标签 → 约 2 秒内 `pve-nas-patch.service` 自动执行 `--repair`，标签恢复
   - `dpkg --remove pve-nas-mount`：prerm 清理 sitelib bootstrap 与脚本标签，包文件移除；`/etc/pve/priv/nas-mounts.json`、`/etc/nas-credentials/`、fstab 托管块、`/etc/pve/storage.cfg` 里的存储条目均保留
+  - 用 GitHub Release 上的一行脚本重装：`curl -fsSL .../install.sh | bash` → 自动找到 v1.0.0、下载 `.deb`、`SHA256 checksum OK`、apt 安装（顺带修复了测试机原有的半截 dist-upgrade 依赖）、postinst 自检通过、`RC=0`
+- **真实重启测试**（v1.0.0，2026-12-24 00:56，CT 100 运行中 + 3 条挂载全部在线）：
+  - 00:56:38 发出重启；关机日志 00:56:41 开始：`/mnt/isos`、`/mnt/nfs-nvr` 立即卸载 → 00:56:48 CT 100 正常停止（4 秒）→ 同一秒 `/mnt/nvr` 卸载（`RequiresMountsFor=/mnt/nvr` 生效，容器先停、挂载后卸）→ 00:57:00 到达 `reboot.target`、`Journal stopped`。**关机全程约 22 秒，没有任何 stop job 超时、没有卡在关机界面**；只有 pvestatd 在卸载后打了三行 `unable to activate storage ... not mounted`（因为 `is_mountpoint=1`，属正常保护，避免往底层目录写数据）
+  - 00:57:14 新系统启动（`Startup finished in 2.7s (kernel) + 21.8s (userspace) = 24.5s`）；00:57:24 `pve-nas-reconcile.timer` 与 `pve-nas-patch.path` 已启动；00:57:30 `smb-nvr`、`smb-isos` 自动挂载，00:57:33 `nfs-nvr` 自动挂载，00:57:34 pveproxy 就绪
+  - 重启后：`pve-nas list` 三条全部 `mounted`；`pvesh get /nodes/pve/storage` 三个存储全部 `active:1, enabled:1`；`pve-nas-reconcile.service` 每 15–20 秒正常执行；`index.html.tpl` 脚本标签与 sitelib bootstrap 完好；网页「NAS 挂载」标签页与左侧存储树（nfs-nvr / smb-isos / smb-nvr）正常显示
+  - 手动启动 CT 100 后容器内 `df -h /mnt/nvr` 为 `//10.10.10.8/nvr 932G`，`ls /mnt/nvr` 显示 `dump easynvr_rec import template`（CT 100 的 `onboot` 未开所以重启后不自动启动，配置里的 `mp0` 保持不变）
+  - 说明：从公网通过隧道访问网页在重启后约 2 分钟才恢复，那是隧道/端口映射重连时间，主机本身 25 秒内已启动完成、挂载全部就绪
 - SMB：空密码 / 匿名挂载被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示；填入真实凭据后挂载成功
 - LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
 - `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
