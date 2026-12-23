@@ -2,7 +2,7 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1（后端 + CLI + API）与 M2（LXC 挂载点 API）代码已完成，通过 129 项本地单元测试**，尚未在实际 PVE 主机上部署验证；M3（前端 JS + 注入）、M4（打包 / 一键安装）待做。
+> 状态：**M1（后端 + CLI + API）、M2（LXC 挂载点 API）、M3（前端图形界面）已完成并在真实 PVE 9.2.2 上验证**，135 项本地单元测试通过；M4（.deb 打包 / 一键安装脚本 / GitHub Actions 发布）待做。
 
 ## 功能
 
@@ -17,11 +17,21 @@ Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `m
 - `/etc/fstab` 只修改插件自己的托管块（`# >>> pve-nas-plugin: <id> >>> ... # <<< pve-nas-plugin`），你手写的条目一个字节都不动
 - 每次修改 fstab 前备份到 `/var/backups/pve-nas/`，并先通过 `findmnt --verify` 校验，失败自动回滚
 
+## 图形界面用法
+
+安装后刷新 PVE 网页（或重新登录）：
+
+- **节点视图 → 磁盘 → NAS 挂载**：列表显示每个挂载的 ID、类型、服务器、导出/共享、主机目录、状态、使用量；工具栏上有「新增 NFS 挂载」「新增 SMB 挂载」「刷新」「挂载」「卸载」「编辑」「删除」。
+- **新增 / 编辑挂载对话框**：填服务器、导出路径或 SMB 共享、用户名 / 密码（SMB）、主机挂载目录、挂载参数，以及 `_netdev` / `nofail` / 自动挂载 / 自动重试（间隔、最大次数）。点**「扫描共享」**会列出服务器上的 NFS 导出或 SMB 共享（下拉可选），点**「测试连接」**在保存前验证。
+- **容器视图 → 资源 → 新增 → 挂载 NAS 到容器（NFS / SMB）**：下拉选择已配置的 NAS 挂载（或直接点对话框里的「新建 NFS 挂载…」「新建 SMB 挂载…」现场创建），填容器内路径和可选的 `mpN`，保存即写入容器的挂载点并自动生成 `RequiresMountsFor` 依赖；容器正在运行时提示是否立即重启。
+- **新增 → 编辑挂载点（NAS / 绑定路径）**：修改已有绑定挂载点的容器内路径、只读、备份。
+- 界面为中文 / 英文双语（跟随 PVE 语言自动切换）。
+
 ## 升级安全性
 
 | 文件 | pve-manager 升级时 | 处理方式 |
 |---|---|---|
-| `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | dpkg trigger + systemd path unit 自动重插一行 `<script>`（M3） |
+| `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | systemd path unit 监听模板与 pvemanagerlib.js 变化后自动重插 `<script src="/pve2/js/pve-nas.js?ver=...">`（M4 会再加 dpkg trigger） |
 | `/usr/share/perl5/PVE/API2.pm` | 被覆盖 | **完全不修改**。API 注册写在 perl sitelib 的 `PVE/API2.pm` 引导文件里，它先加载原版再追加注册 |
 | `/usr/share/perl5/PVE/NasMount.pm` 等新文件 | 不受影响 | 不属于任何 PVE 包 |
 | `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/systemd/system/pve-container@*.d/` | 不受影响 | 插件自己的数据 |
@@ -29,7 +39,7 @@ Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `m
 ## 架构
 
 ```
-浏览器 ExtJS (M3)
+浏览器 ExtJS (frontend/pve-nas.js)
    │  PVE 自带 ticket / CSRF / RBAC
    ▼
 pveproxy ── /api2/json/nas/{node}/...
@@ -52,9 +62,12 @@ backend/PVE/NasMount/LXC.pm          LXC 挂载点（mpN）与容器启动依赖
 backend/bootstrap/PVE/API2.pm        安装到 perl sitelib 的引导文件（不改原版 API2.pm）
 sbin/pve-nas                         命令行工具
 patch/pve-nas-patch                  幂等安装 / 重打补丁脚本
-systemd/pve-nas-reconcile.{service,timer}   自动重试
-frontend/pve-nas.js                  前端（M3）
-t/unit-test.pl                       离线单元测试（83 项，无需 PVE 主机）
+systemd/pve-nas-reconcile.{service,timer}   自动重试（每 15 秒）
+systemd/pve-nas-patch.{service,path}        pve-manager 升级后自动重打补丁
+frontend/pve-nas.js                  前端：节点「NAS 挂载」标签页 + 容器挂载点对话框 + PVE 视图挂接
+ci/check-anchors.sh                  锚点检查（CI 每周抓取 pve-manager 源码核对）
+.github/workflows/anchor-check.yml   GitHub Actions：单元测试 + 锚点监控
+t/unit-test.pl                       离线单元测试（135 项，无需 PVE 主机）
 ```
 
 ## REST API
@@ -119,7 +132,7 @@ pve-nas lxc del 106 mp2
 perl t/unit-test.pl
 ```
 
-用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 129 项断言。无需 PVE 主机。
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 135 项断言。无需 PVE 主机。
 
 ## 许可证
 
@@ -127,20 +140,27 @@ AGPL-3.0-or-later，见 [LICENSE](LICENSE)。
 
 ## 实测记录（PVE 9.2.2 测试节点）
 
-M1 + M2 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 验证：
+M1 + M2 + M3 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 NFS / SMB / LXC 与浏览器界面验证：
 
-- `pve-nas-patch --no-restart`：安装、API 注册自检、`pvesh get /nas/pve/mounts` 自检全部通过
+- `pve-nas-patch --no-restart`：安装、API 注册自检、前端锚点自检、`pvesh get /nas/pve/mounts` 自检全部通过
 - `pvesh` 与真实 HTTPS（pveproxy + CSRF）两条路径都验证了：`GET/POST/PUT/DELETE /mounts`、`mount`、`unmount`、`discover`（NFS 与 SMB）、`test`、`reconcile`
 - NFS：创建 → 写入 `/etc/fstab` 托管块 → 挂载 nfs4 → 列表显示挂载状态与容量 → 改导出路径 → 卸载 → 删除，全程通过
-- SMB：`smbclient -L` 探测到共享列表；`username=guest` 空密码与匿名（`guest` 选项）两种挂载都被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示
+- **M3 图形界面**（PVE 9.2.2 / ExtJS 7，Edge 实测）：
+  - 节点视图「磁盘 → NAS 挂载」标签页正常打开，列表显示已挂载 SMB 的容量与状态
+  - 「新增 SMB 挂载」对话框里填 `10.10.10.8` + 用户名 `fannas` + 密码，点「扫描共享」列出 7 个共享（isos / mswu / strm / zx-pool / nvr / nas-nfs / pve）并可下拉选择；「测试连接」返回“认证成功，共享 nvr 存在”；保存后主机 `/mnt/nvr` 成功挂载 `//10.10.10.8/nvr`（932G，含 `easynvr_rec`）
+  - 容器 CT 100「资源 → 新增 → 挂载 NAS 到容器（NFS / SMB）」选择 `smb-nvr`，容器内路径 `/mnt/nvr`，自动分配 `mp0: /mnt/nvr,mp=/mnt/nvr,backup=0`，并生成 `pve-container@100.service.d/nas-mounts.conf`（`RequiresMountsFor=/mnt/nvr`）；启动 CT 100 后容器内 `df -h /mnt/nvr` 与 `ls /mnt/nvr` 都看到 NAS 共享
+- SMB：空密码 / 匿名挂载被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示；填入真实凭据后挂载成功
 - LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
 - `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
 
-实测中修掉的三个坑（已在代码里）：
+实测中修掉的问题（已在代码里）：
 
 1. **`protected => 1`**：pveproxy 的 worker 以 `www-data` 运行，写 `/etc/fstab`、`/var/backups` 等 root 文件会 `Permission denied`。PVE 的机制是给需要 root 的 API 方法加 `protected => 1`，pveproxy 会自动把请求转发给本地 root 的 pvedaemon 执行。所有插件接口都已加上。
 2. **`perl -T` 污点模式**：pvedaemon/pveproxy 带 `-T`，从配置文件读出的字符串是"污点"数据，传给 `exec` 会报 `Insecure dependency in exec`。`load_config`/`load_state` 统一做去污点处理，`run_cmd` 的参数也再兜一层。
 3. **`PVE::Tools::run_command` 的 outfunc 逐行回调、不带换行符**：`showmount -e` 曾因此解析出空列表；`run_cmd` 现在每行补 `\n`，并改用 `eval` 而不是 `noerr` 以便拿到真实错误文本（`exit code 1`、`got signal`、超时等）。
+4. **mount.cifs 凭据文件不能有空格**：`username = fannas` / `password = xxx` 这种写法 `smbclient -A` 能正常读，但内核 `mount.cifs` 不裁剪等号后的空格，空格的密码直接用 → `STATUS_LOGON_FAILURE` / `mount error(13)`。凭据文件已改为 `username=...` / `password=...`（`mount_mount` 挂载前也会重新生成凭据文件）。
+5. **`Proxmox.Utils.API2Request` 的 URL 规则**：它会给不以 `/api2` 开头的 URL 自动加 `/api2/extjs` 前缀，并要求返回 `{success, data}` 包装；直接传 `/api2/json/...` 会因缺少 `success` 字段被判为失败（界面显示“未知错误”）。前端 API 调用统一用 `/nas/{node}/...`，Ext 数据源（grid store）才用 `/api2/json/nas/{node}/...` 并设 `pageSize: 0`（PVE 接口 schema 拒绝 `page/start/limit` 参数）。
+6. **ExtJS 7 前端挂接**：`'use strict'` 与 `Ext.define({override})` 里的 `callParent` 在 PVE 9 的打包方式下会崩（`Cannot read properties of null (reading 'apply')`）；改为普通原型方法包装。节点标签页必须在 `PVE.panel.Config::insertNodes` 阶段注入（PVE 在该方法后 `delete me.items`，之后再 `me.add` 会报 `items` 未定义）。
 
 另外两个环境相关的注意点（非插件问题）：
 

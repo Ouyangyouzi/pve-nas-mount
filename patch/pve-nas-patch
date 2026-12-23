@@ -256,17 +256,30 @@ install_file("$srcroot/frontend/pve-nas.js", $JS_DST, 0644);
 if (-f $INDEX_TPL) {
     my $content = read_file($INDEX_TPL);
     fail("cannot read $INDEX_TPL") if !defined $content;
-    if ($content =~ /\/pve2\/js\/pve-nas\.js/) {
+
+    # cache-busting version = JS file mtime
+    my $js_mtime = (stat($JS_DST))[9] || time();
+    my $js_tag =
+        qq{<script type="text/javascript" src="/pve2/js/pve-nas.js?ver=$js_mtime"></script>$JS_MARKER};
+
+    my $changed = 0;
+    if ($content =~ m{/pve2/js/pve-nas\.js}) {
+        # refresh the ?ver=... suffix of the already inserted line
+        $changed = 1
+            if $content =~ s{^[ \t]*<script[^\n]*/pve2/js/pve-nas\.js[^\n]*</script>[^\n]*}{    $js_tag}m;
         info("$INDEX_TPL already patched");
     } else {
         my $count = ($content =~
-            s/^([ \t]*<script[^\n]*pvemanagerlib\.js[^\n]*<\/script>[ \t]*)$/$1\n    $JS_TAG$JS_MARKER/m);
+            s{^([ \t]*<script[^\n]*pvemanagerlib\.js[^\n]*</script>[ \t]*)$}{$1\n    $js_tag}m);
         if ($count != 1) {
             fail("cannot find the pvemanagerlib.js script tag in $INDEX_TPL");
         }
+        $changed = 1;
+        info("patched $INDEX_TPL (inserted pve-nas.js script tag)");
+    }
+    if ($changed) {
         backup_file($INDEX_TPL);
         write_file_atomic($INDEX_TPL, $content, 0644);
-        info("patched $INDEX_TPL (inserted pve-nas.js script tag)");
     }
 } else {
     info("warning: $INDEX_TPL not found, frontend script tag not installed");

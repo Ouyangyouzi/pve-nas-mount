@@ -346,8 +346,9 @@ $r = PVE::NasMount::update_mount('smb-doc', {
 });
 is($r->{mounted}, 1, 'cifs: created and mounted');
 my $cred = $PVE::Tools::FILES{'/etc/nas-credentials/smb-doc.cred'} // '';
-like($cred, qr/^username = alice$/m, 'cifs: credential file has username');
-like($cred, qr/^password = s3cret$/m, 'cifs: credential file has password');
+like($cred, qr/^username=alice$/m, 'cifs: credential file has username');
+like($cred, qr/^password=s3cret$/m, 'cifs: credential file has password');
+like($cred, qr/^password=\S+$/m, 'cifs: credential file uses key=value without spaces');
 like($PVE::Tools::FILES{$FSTAB}, qr{^//11\.11\.11\.9/doc /mnt/doc cifs credentials=/etc/nas-credentials/smb-doc\.cred,vers=3\.1\.1}m,
     'cifs: fstab line uses credentials file');
 
@@ -394,7 +395,7 @@ $r = PVE::NasMount::update_mount('smb-nopw', {
 is($r->{mounted}, 1, 'cifs without password: mounted');
 is(
     $PVE::Tools::FILES{'/etc/nas-credentials/smb-nopw.cred'},
-    "username = guest\npassword = \n",
+    "username=guest\npassword=\n",
     'cifs without password: empty password line written (avoids prompting)',
 );
 PVE::NasMount::unmount_mount('smb-nopw');

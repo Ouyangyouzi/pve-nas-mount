@@ -10,14 +10,114 @@
  * This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
  */
 (function () {
-    'use strict';
 
     if (window.__PVENAS_LOADED__) {
         return;
     }
     window.__PVENAS_LOADED__ = true;
 
-    const API_BASE = (node) => `/api2/json/nas/${node}`;
+    // ---------------------------------------------------------------------
+    // Tiny translation helper: PVE's gettext catalog has no strings for this
+    // plugin, so use a built-in Chinese dictionary when the PVE UI itself is
+    // running in Chinese.
+    // ---------------------------------------------------------------------
+
+    const ZH = {
+        'NAS Mounts': 'NAS 挂载',
+        'Add NFS': '新增 NFS 挂载',
+        'Add SMB': '新增 SMB 挂载',
+        'Add NFS mount': '新增 NFS 挂载',
+        'Add SMB mount': '新增 SMB 挂载',
+        'Edit mount {0}': '编辑挂载 {0}',
+        'Discover': '扫描共享',
+        'Test connection': '测试连接',
+        'Connection test': '连接测试',
+        'failed': '失败',
+        '{0} entries found': '扫描到 {0} 个共享',
+        'Save': '保存',
+        'Cancel': '取消',
+        'Reload': '刷新',
+        'Mount': '挂载',
+        'Unmount': '卸载',
+        'Edit': '编辑',
+        'Remove': '删除',
+        'Confirm': '确认',
+        'Error': '错误',
+        'Warning': '警告',
+        'Info': '信息',
+        'ID': 'ID',
+        'Type': '类型',
+        'Server': '服务器',
+        'Export / Share': '导出 / 共享',
+        'Export path': '导出路径 (NFS)',
+        'SMB share': '共享文件夹 (SMB)',
+        'Username': '用户名',
+        'Password': '密码',
+        'Domain': '域（可选）',
+        'Mount directory': '主机挂载目录',
+        'Mount options': '挂载参数',
+        'Enabled': '启用',
+        'wait for network': '等待网络就绪',
+        'do not block boot when unavailable': '不可用时不要阻塞开机',
+        'Automount': '自动挂载',
+        'x-systemd.automount (mount on first access)': 'x-systemd.automount（首次访问时自动挂载）',
+        'Auto retry': '自动重试',
+        'Retry interval (s)': '重试间隔（秒）',
+        'Max retries (0=unlimited)': '最大重试次数（0=无限）',
+        'Comment': '备注',
+        'Status': '状态',
+        'State': '状态',
+        'Usage': '使用量',
+        'Mounted': '已挂载',
+        'Not mounted': '未挂载',
+        'Disabled': '已禁用',
+        'Unmounted (paused)': '已卸载（暂停重试）',
+        'Failed (gave up)': '失败（已放弃重试）',
+        'Failed, retrying': '失败，重试中',
+        'Source mismatch': '来源不一致',
+        'leave empty to keep stored password': '留空则保留已保存的密码',
+        'lower case letter, digits, _ and -, max 21 chars': '小写字母开头，可含数字、_ 和 -，最多 21 个字符',
+        'Select an entry first': '请先选择一条记录',
+        'Select a mount point entry first': '请先选择一个挂载点条目',
+        'Unmount {0} ({1})?': '卸载 {0}（{1}）？',
+        'Remove mount definition {0}?': '删除挂载配置 {0}？',
+        'Host path': '主机路径（已配置的 NAS 挂载）',
+        'Path in container': '容器内路径',
+        'Mount point': '挂载点编号 (mpN)',
+        'default: same as host path': '默认：与主机路径相同',
+        'leave empty for automatic (mpN)': '留空自动分配 (mpN)',
+        'Read-only': '只读',
+        'Backup': '参与备份',
+        'Add mount point to container {0}': '为容器 {0} 添加 NAS 挂载点',
+        'Edit mount point {0} of container {1}': '编辑容器 {1} 的挂载点 {0}',
+        'Mount point (NAS / bind)': '挂载 NAS 到容器（NFS / SMB）',
+        'Edit mount point (NAS / bind)': '编辑挂载点（NAS / 绑定路径）',
+        'The container must be restarted for the mount point change to take effect. Restart now?': '挂载点修改需要重启容器后生效，现在重启吗？',
+        'Restart required': '需要重启',
+        'Only bind mount points (host paths) can be edited here': '这里只能编辑绑定挂载点（主机路径）',
+        'Create NFS mount...': '新建 NFS 挂载…',
+        'Create SMB mount...': '新建 SMB 挂载…',
+        'Select or create a NAS mount': '选择或新建 NAS 挂载',
+        'No NAS mounts yet - create one below': '尚未配置 NAS 挂载，请点下方按钮新建',
+        'New mount saved, please select the container path if needed': '新挂载已保存，请确认容器内路径',
+    };
+
+    const IS_ZH =
+        typeof gettext === 'function'
+            ? gettext('Resources') !== 'Resources'
+            : (window.navigator.language || '').toLowerCase().indexOf('zh') === 0;
+
+    function L(s) {
+        if (IS_ZH && Object.prototype.hasOwnProperty.call(ZH, s)) {
+            return ZH[s];
+        }
+        return typeof gettext === 'function' ? gettext(s) : s;
+    }
+
+    // Proxmox.Utils.API2Request prefixes "/api2/extjs" itself (and expects the
+    // {success, data} envelope), so API2Request URLs must not start with "/api2".
+    const API_BASE = (node) => `/nas/${node}`;
+    const API_JSON = (node) => `/api2/json/nas/${node}`;
 
     const NATIVE_OPTIONS = 'vers=4.2,rw,soft,timeo=15,retrans=2';
     const CIFS_OPTIONS = 'vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft';
@@ -42,23 +142,23 @@
     function stateInfo(rec) {
         if (rec.mounted) {
             if (rec.source_matches === 0) {
-                return { text: gettext('Source mismatch'), color: '#e07a00' };
+                return { text: L('Source mismatch'), color: '#e07a00' };
             }
-            return { text: gettext('Mounted'), color: '#3da13d' };
+            return { text: L('Mounted'), color: '#3da13d' };
         }
         if (!rec.enabled) {
-            return { text: gettext('Disabled'), color: '#999' };
+            return { text: L('Disabled'), color: '#999' };
         }
         if (rec.paused) {
-            return { text: gettext('Unmounted (paused)'), color: '#999' };
+            return { text: L('Unmounted (paused)'), color: '#999' };
         }
         if (rec.gaveup) {
-            return { text: gettext('Failed (gave up)'), color: '#c94a4a' };
+            return { text: L('Failed (gave up)'), color: '#c94a4a' };
         }
         if (rec.retry_attempts > 0) {
-            return { text: gettext('Failed, retrying'), color: '#e07a00' };
+            return { text: L('Failed, retrying'), color: '#e07a00' };
         }
-        return { text: gettext('Not mounted'), color: '#999' };
+        return { text: L('Not mounted'), color: '#999' };
     }
 
     function reloadGrid(grid) {
@@ -92,7 +192,7 @@
             const isCifs = me.mtype === 'cifs';
 
             let exportCombo = Ext.create('Ext.form.field.ComboBox', {
-                fieldLabel: gettext('Export path'),
+                fieldLabel: L('Export path'),
                 name: 'export',
                 editable: true,
                 forceSelection: false,
@@ -107,7 +207,7 @@
             });
 
             let shareCombo = Ext.create('Ext.form.field.ComboBox', {
-                fieldLabel: gettext('SMB share'),
+                fieldLabel: L('SMB share'),
                 name: 'share',
                 editable: true,
                 forceSelection: false,
@@ -121,7 +221,7 @@
             });
 
             let usernameField = Ext.create('Ext.form.field.Text', {
-                fieldLabel: gettext('Username'),
+                fieldLabel: L('Username'),
                 name: 'username',
                 allowBlank: true,
                 hidden: !isCifs,
@@ -129,17 +229,17 @@
             });
 
             let passwordField = Ext.create('Ext.form.field.Text', {
-                fieldLabel: gettext('Password'),
+                fieldLabel: L('Password'),
                 name: 'password',
                 inputType: 'password',
                 allowBlank: true,
                 hidden: !isCifs,
                 disabled: !isCifs,
-                emptyText: me.isNew ? '' : gettext('leave empty to keep stored password'),
+                emptyText: me.isNew ? '' : L('leave empty to keep stored password'),
             });
 
             let domainField = Ext.create('Ext.form.field.Text', {
-                fieldLabel: gettext('Domain'),
+                fieldLabel: L('Domain'),
                 name: 'domain',
                 allowBlank: true,
                 hidden: !isCifs,
@@ -154,17 +254,17 @@
                 items: [
                     {
                         xtype: 'textfield',
-                        fieldLabel: gettext('ID'),
+                        fieldLabel: L('ID'),
                         name: 'id',
                         allowBlank: false,
                         regex: /^[a-z][a-z0-9_-]{0,20}$/,
-                        regexText: gettext('lower case letter, digits, _ and -, max 21 chars'),
+                        regexText: L('lower case letter, digits, _ and -, max 21 chars'),
                         disabled: !me.isNew,
                         value: me.rec ? me.rec.get('id') : '',
                     },
                     {
                         xtype: 'textfield',
-                        fieldLabel: gettext('Server'),
+                        fieldLabel: L('Server'),
                         name: 'server',
                         allowBlank: false,
                         emptyText: '11.11.11.9',
@@ -176,21 +276,21 @@
                     domainField,
                     {
                         xtype: 'textfield',
-                        fieldLabel: gettext('Mount directory'),
+                        fieldLabel: L('Mount directory'),
                         name: 'target',
                         allowBlank: false,
                         emptyText: '/mnt/nas',
                     },
                     {
                         xtype: 'textfield',
-                        fieldLabel: gettext('Mount options'),
+                        fieldLabel: L('Mount options'),
                         name: 'options',
                         allowBlank: true,
                         emptyText: isCifs ? CIFS_OPTIONS : NATIVE_OPTIONS,
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('Enabled'),
+                        fieldLabel: L('Enabled'),
                         name: 'enabled',
                         inputValue: 1,
                         uncheckedValue: 0,
@@ -198,34 +298,34 @@
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('_netdev'),
+                        fieldLabel: L('_netdev'),
                         name: 'netdev',
                         inputValue: 1,
                         uncheckedValue: 0,
                         checked: true,
-                        boxLabel: gettext('wait for network'),
+                        boxLabel: L('wait for network'),
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('nofail'),
+                        fieldLabel: L('nofail'),
                         name: 'nofail',
                         inputValue: 1,
                         uncheckedValue: 0,
                         checked: true,
-                        boxLabel: gettext('do not block boot when unavailable'),
+                        boxLabel: L('do not block boot when unavailable'),
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('Automount'),
+                        fieldLabel: L('Automount'),
                         name: 'automount',
                         inputValue: 1,
                         uncheckedValue: 0,
                         checked: false,
-                        boxLabel: gettext('x-systemd.automount (mount on first access)'),
+                        boxLabel: L('x-systemd.automount (mount on first access)'),
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('Auto retry'),
+                        fieldLabel: L('Auto retry'),
                         name: 'retry_enabled',
                         inputValue: 1,
                         uncheckedValue: 0,
@@ -233,7 +333,7 @@
                     },
                     {
                         xtype: 'numberfield',
-                        fieldLabel: gettext('Retry interval (s)'),
+                        fieldLabel: L('Retry interval (s)'),
                         name: 'retry_interval',
                         minValue: 5,
                         maxValue: 3600,
@@ -241,7 +341,7 @@
                     },
                     {
                         xtype: 'numberfield',
-                        fieldLabel: gettext('Max retries (0=unlimited)'),
+                        fieldLabel: L('Max retries (0=unlimited)'),
                         name: 'retry_max',
                         minValue: 0,
                         maxValue: 1000,
@@ -249,7 +349,7 @@
                     },
                     {
                         xtype: 'textfield',
-                        fieldLabel: gettext('Comment'),
+                        fieldLabel: L('Comment'),
                         name: 'comment',
                         allowBlank: true,
                     },
@@ -257,7 +357,7 @@
             });
 
             let statusBox = Ext.create('Ext.form.field.Display', {
-                fieldLabel: gettext('Status'),
+                fieldLabel: L('Status'),
                 value: '',
                 hidden: true,
             });
@@ -268,12 +368,12 @@
                 statusBox.setValue(msg);
                 statusBox.setHidden(!msg);
                 if (isError || res.ok === 0 || (res.ok === false)) {
-                    Ext.Msg.alert(gettext('Connection test'), msg || gettext('failed'));
+                    Ext.Msg.alert(L('Connection test'), msg || L('failed'));
                 }
             };
 
             let discoverBtn = Ext.create('Ext.button.Button', {
-                text: gettext('Discover'),
+                text: L('Discover'),
                 iconCls: 'fa fa-search',
                 handler: function () {
                     let params = {
@@ -306,7 +406,7 @@
                             showResult({
                                 ok: 1,
                                 message: Ext.String.format(
-                                    gettext('{0} entries found'),
+                                    L('{0} entries found'),
                                     (data.items || []).length,
                                 ),
                             });
@@ -316,7 +416,7 @@
             });
 
             let testBtn = Ext.create('Ext.button.Button', {
-                text: gettext('Test connection'),
+                text: L('Test connection'),
                 iconCls: 'fa fa-plug',
                 handler: function () {
                     let v = form.getValues();
@@ -350,16 +450,16 @@
             Ext.apply(me, {
                 title: me.isNew
                     ? me.mtype === 'cifs'
-                        ? gettext('Add SMB mount')
-                        : gettext('Add NFS mount')
-                    : Ext.String.format(gettext('Edit mount {0}'), me.rec.get('id')),
+                        ? L('Add SMB mount')
+                        : L('Add NFS mount')
+                    : Ext.String.format(L('Edit mount {0}'), me.rec.get('id')),
                 items: [form],
                 buttons: [
                     discoverBtn,
                     testBtn,
                     '->',
                     {
-                        text: gettext('Save'),
+                        text: L('Save'),
                         iconCls: 'fa fa-floppy-o',
                         handler: function () {
                             let v = form.getValues();
@@ -403,12 +503,15 @@
                                 params: params,
                                 waitMsgTarget: me,
                                 failure: function (response) {
-                                    Ext.Msg.alert(gettext('Error'), response.htmlStatus);
+                                    Ext.Msg.alert(L('Error'), response.htmlStatus);
                                 },
                                 success: function (response) {
                                     let data = response.result.data || {};
                                     if (data.warning) {
-                                        Ext.Msg.alert(gettext('Warning'), data.warning);
+                                        Ext.Msg.alert(L('Warning'), data.warning);
+                                    }
+                                    if (Ext.isFunction(me.onSaved)) {
+                                        me.onSaved(params);
                                     }
                                     me.afterSave();
                                     me.close();
@@ -417,7 +520,7 @@
                         },
                     },
                     {
-                        text: gettext('Cancel'),
+                        text: L('Cancel'),
                         handler: function () {
                             me.close();
                         },
@@ -518,9 +621,10 @@
                 ],
                 proxy: {
                     type: 'ajax',
-                    url: API_BASE(me.nodename) + '/mounts',
+                    url: API_JSON(me.nodename) + '/mounts',
                     reader: { type: 'json', rootProperty: 'data' },
                 },
+                pageSize: 0,
                 autoLoad: true,
             });
 
@@ -530,7 +634,7 @@
             const requireSel = () => {
                 let rec = getSel();
                 if (!rec) {
-                    Ext.Msg.alert(gettext('Error'), gettext('Select an entry first'));
+                    Ext.Msg.alert(L('Error'), L('Select an entry first'));
                     return null;
                 }
                 return rec;
@@ -543,20 +647,20 @@
                         method: 'POST',
                         waitMsgTarget: me,
                         failure: function (response) {
-                            Ext.Msg.alert(gettext('Error'), response.htmlStatus);
+                            Ext.Msg.alert(L('Error'), response.htmlStatus);
                             reloadGrid(me.grid);
                         },
                         success: function (response) {
                             let data = response.result.data || {};
                             if (data.warning) {
-                                Ext.Msg.alert(gettext('Warning'), data.warning);
+                                Ext.Msg.alert(L('Warning'), data.warning);
                             }
                             reloadGrid(me.grid);
                         },
                     });
                 };
                 if (confirmText) {
-                    Ext.Msg.confirm(gettext('Confirm'), confirmText, function (btn) {
+                    Ext.Msg.confirm(L('Confirm'), confirmText, function (btn) {
                         if (btn === 'yes') {
                             run();
                         }
@@ -595,7 +699,7 @@
                         width: 120,
                     },
                     {
-                        text: gettext('Type'),
+                        text: L('Type'),
                         dataIndex: 'type',
                         width: 60,
                         renderer: function (v) {
@@ -603,12 +707,12 @@
                         },
                     },
                     {
-                        text: gettext('Server'),
+                        text: L('Server'),
                         dataIndex: 'server',
                         width: 130,
                     },
                     {
-                        text: gettext('Export / Share'),
+                        text: L('Export / Share'),
                         width: 190,
                         renderer: function (v, meta, rec) {
                             return Ext.htmlEncode(
@@ -617,12 +721,12 @@
                         },
                     },
                     {
-                        text: gettext('Mount directory'),
+                        text: L('Mount directory'),
                         dataIndex: 'target',
                         width: 170,
                     },
                     {
-                        text: gettext('State'),
+                        text: L('State'),
                         width: 160,
                         renderer: function (v, meta, rec) {
                             let st = stateInfo(rec.data);
@@ -631,7 +735,7 @@
                         },
                     },
                     {
-                        text: gettext('Usage'),
+                        text: L('Usage'),
                         width: 160,
                         renderer: function (v, meta, rec) {
                             if (!rec.get('mounted') || rec.get('size') === undefined) {
@@ -641,7 +745,7 @@
                         },
                     },
                     {
-                        text: gettext('Info'),
+                        text: L('Info'),
                         flex: 1,
                         renderer: function (v, meta, rec) {
                             let d = rec.data;
@@ -665,21 +769,21 @@
                         dock: 'top',
                         items: [
                             {
-                                text: gettext('Add NFS'),
+                                text: L('Add NFS'),
                                 iconCls: 'fa fa-fw fa-plus',
                                 handler: function () {
                                     openEdit(null, 'nfs');
                                 },
                             },
                             {
-                                text: gettext('Add SMB'),
+                                text: L('Add SMB'),
                                 iconCls: 'fa fa-fw fa-plus',
                                 handler: function () {
                                     openEdit(null, 'cifs');
                                 },
                             },
                             {
-                                text: gettext('Reload'),
+                                text: L('Reload'),
                                 iconCls: 'fa fa-fw fa-refresh',
                                 handler: function () {
                                     reloadGrid(me.grid);
@@ -688,7 +792,7 @@
                             '-',
                             {
                                 xtype: 'proxmoxButton',
-                                text: gettext('Mount'),
+                                text: L('Mount'),
                                 iconCls: 'fa fa-fw fa-play',
                                 disabled: true,
                                 selModel: me.selModel,
@@ -704,7 +808,7 @@
                             },
                             {
                                 xtype: 'proxmoxButton',
-                                text: gettext('Unmount'),
+                                text: L('Unmount'),
                                 iconCls: 'fa fa-fw fa-stop',
                                 disabled: true,
                                 selModel: me.selModel,
@@ -718,7 +822,7 @@
                                             rec,
                                             'unmount',
                                             Ext.String.format(
-                                                gettext('Unmount {0} ({1})?'),
+                                                L('Unmount {0} ({1})?'),
                                                 rec.get('id'),
                                                 rec.get('target'),
                                             ),
@@ -728,7 +832,7 @@
                             },
                             {
                                 xtype: 'proxmoxButton',
-                                text: gettext('Edit'),
+                                text: L('Edit'),
                                 iconCls: 'fa fa-fw fa-pencil',
                                 disabled: true,
                                 selModel: me.selModel,
@@ -744,7 +848,7 @@
                             },
                             {
                                 xtype: 'proxmoxButton',
-                                text: gettext('Remove'),
+                                text: L('Remove'),
                                 iconCls: 'fa fa-fw fa-trash-o',
                                 disabled: true,
                                 selModel: me.selModel,
@@ -757,9 +861,9 @@
                                         return;
                                     }
                                     Ext.Msg.confirm(
-                                        gettext('Confirm'),
+                                        L('Confirm'),
                                         Ext.String.format(
-                                            gettext('Remove mount definition {0}?'),
+                                            L('Remove mount definition {0}?'),
                                             rec.get('id'),
                                         ),
                                         function (btn) {
@@ -775,7 +879,7 @@
                                                 waitMsgTarget: me,
                                                 failure: function (response) {
                                                     Ext.Msg.alert(
-                                                        gettext('Error'),
+                                                        L('Error'),
                                                         response.htmlStatus,
                                                     );
                                                 },
@@ -820,7 +924,7 @@
             me.isNew = !me.rec;
 
             let sourceCombo = Ext.create('Ext.form.field.ComboBox', {
-                fieldLabel: gettext('Host path'),
+                fieldLabel: L('Host path'),
                 name: 'source',
                 editable: true,
                 forceSelection: false,
@@ -834,17 +938,17 @@
             });
 
             let targetField = Ext.create('Ext.form.field.Text', {
-                fieldLabel: gettext('Path in container'),
+                fieldLabel: L('Path in container'),
                 name: 'target',
                 allowBlank: true,
-                emptyText: gettext('default: same as host path'),
+                emptyText: L('default: same as host path'),
             });
 
             let mpField = Ext.create('Ext.form.field.Text', {
-                fieldLabel: gettext('Mount point'),
+                fieldLabel: L('Mount point'),
                 name: 'mp',
                 allowBlank: true,
-                emptyText: gettext('leave empty for automatic (mpN)'),
+                emptyText: L('leave empty for automatic (mpN)'),
                 disabled: !me.isNew,
             });
 
@@ -858,7 +962,7 @@
                     mpField,
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('Read-only'),
+                        fieldLabel: L('Read-only'),
                         name: 'ro',
                         inputValue: 1,
                         uncheckedValue: 0,
@@ -866,7 +970,7 @@
                     },
                     {
                         xtype: 'checkboxfield',
-                        fieldLabel: gettext('Backup'),
+                        fieldLabel: L('Backup'),
                         name: 'backup',
                         inputValue: 1,
                         uncheckedValue: 0,
@@ -875,38 +979,81 @@
                 ],
             });
 
-            Proxmox.Utils.API2Request({
-                url: API_BASE(me.nodename) + '/mounts',
-                method: 'GET',
-                failure: function () {},
-                success: function (response) {
-                    let items = (response.result.data || [])
-                        .filter((m) => m.enabled)
-                        .map((m) => ({
-                            id: m.id,
-                            target: m.target,
-                            label: m.id + ' (' + m.source_expected + ' -> ' + m.target + ')',
-                        }));
-                    sourceCombo.getStore().loadData(items);
-                    if (me.isNew && items.length && !sourceCombo.getValue()) {
-                        // no auto-select, user picks
-                    }
-                },
-            });
+            let loadMounts = function (selectTarget) {
+                Proxmox.Utils.API2Request({
+                    url: API_BASE(me.nodename) + '/mounts',
+                    method: 'GET',
+                    failure: function () {},
+                    success: function (response) {
+                        let items = (response.result.data || [])
+                            .filter((m) => m.enabled)
+                            .map((m) => ({
+                                id: m.id,
+                                target: m.target,
+                                label:
+                                    m.id +
+                                    ' (' +
+                                    m.source_expected +
+                                    ' -> ' +
+                                    m.target +
+                                    (m.mounted ? '' : ', ' + stateInfo(m).text) +
+                                    ')',
+                            }));
+                        sourceCombo.getStore().loadData(items);
+                        sourceCombo.setEmptyText(
+                            items.length
+                                ? '/mnt/nas'
+                                : L('No NAS mounts yet - create one below'),
+                        );
+                        if (selectTarget) {
+                            sourceCombo.setValue(selectTarget);
+                            if (!targetField.getValue()) {
+                                targetField.setValue(selectTarget);
+                            }
+                        }
+                    },
+                });
+            };
+            loadMounts();
+
+            const createMount = function (type) {
+                Ext.create('PVE.nas.MountEdit', {
+                    autoShow: true,
+                    nodename: me.nodename,
+                    targetType: type,
+                    onSaved: function (params) {
+                        loadMounts(params.target);
+                    },
+                });
+            };
 
             Ext.apply(me, {
                 title: me.isNew
-                    ? Ext.String.format(gettext('Add mount point to container {0}'), me.vmid)
+                    ? Ext.String.format(L('Add mount point to container {0}'), me.vmid)
                     : Ext.String.format(
-                          gettext('Edit mount point {0} of container {1}'),
+                          L('Edit mount point {0} of container {1}'),
                           me.rec.get('key'),
                           me.vmid,
                       ),
                 items: [form],
                 buttons: [
+                    {
+                        text: L('Create NFS mount...'),
+                        iconCls: 'fa fa-plus',
+                        handler: function () {
+                            createMount('nfs');
+                        },
+                    },
+                    {
+                        text: L('Create SMB mount...'),
+                        iconCls: 'fa fa-plus',
+                        handler: function () {
+                            createMount('cifs');
+                        },
+                    },
                     '->',
                     {
-                        text: gettext('Save'),
+                        text: L('Save'),
                         iconCls: 'fa fa-floppy-o',
                         handler: function () {
                             let v = form.getValues();
@@ -931,20 +1078,20 @@
                                 params: params,
                                 waitMsgTarget: me,
                                 failure: function (response) {
-                                    Ext.Msg.alert(gettext('Error'), response.htmlStatus);
+                                    Ext.Msg.alert(L('Error'), response.htmlStatus);
                                 },
                                 success: function (response) {
                                     let data = response.result.data || {};
                                     let finish = function () {
                                         if (data.warning) {
-                                            Ext.Msg.alert(gettext('Warning'), data.warning);
+                                            Ext.Msg.alert(L('Warning'), data.warning);
                                         }
                                         me.close();
                                     };
                                     if (data.restart_required) {
                                         Ext.Msg.confirm(
-                                            gettext('Restart required'),
-                                            gettext(
+                                            L('Restart required'),
+                                            L(
                                                 'The container must be restarted for the mount point change to take effect. Restart now?',
                                             ),
                                             function (btn) {
@@ -960,7 +1107,7 @@
                                                         waitMsgTarget: me,
                                                         failure: function (resp) {
                                                             Ext.Msg.alert(
-                                                                gettext('Error'),
+                                                                L('Error'),
                                                                 resp.htmlStatus,
                                                             );
                                                             finish();
@@ -982,7 +1129,7 @@
                         },
                     },
                     {
-                        text: gettext('Cancel'),
+                        text: L('Cancel'),
                         handler: function () {
                             me.close();
                         },
@@ -1008,139 +1155,170 @@
     });
 
     // ---------------------------------------------------------------------
-    // Overrides
+    // Hooks into existing PVE views
+    //
+    // Plain prototype monkey-patching is used instead of Ext.define({override:})
+    // because callParent() is not reliable inside ExtJS 7 overrides.
     // ---------------------------------------------------------------------
 
-    Ext.define('PVE.nas.NodeConfigOverride', {
-        override: 'PVE.node.Config',
+    function hookNodeConfig() {
+        let cfgProto = window.PVE && PVE.panel && PVE.panel.Config && PVE.panel.Config.prototype;
+        if (cfgProto && !cfgProto.__pvenasInsertNodesPatched) {
+            // PVE.panel.Config::initComponent calls insertNodes(me.items) and
+            // then deletes me.items before Ext.Container initialises the card
+            // container. Injecting the tab inside insertNodes makes it a
+            // regular, first-class tab (same lifecycle as PVE's own tabs).
+            let origInsert = cfgProto.insertNodes;
+            cfgProto.insertNodes = function (items) {
+                try {
+                    if (
+                        this.__pvenasInjectNas &&
+                        Ext.isArray(items) &&
+                        !items.some((it) => it && it.itemId === 'nasMounts')
+                    ) {
+                        let nodename =
+                            this.pveSelNode && this.pveSelNode.data && this.pveSelNode.data.node;
+                        if (nodename) {
+                            items.push({
+                                xtype: 'pveNasMountsPanel',
+                                itemId: 'nasMounts',
+                                title: L('NAS Mounts'),
+                                iconCls: 'fa fa-hdd-o',
+                                groups: ['storage'],
+                                nodename: nodename,
+                            });
+                        }
+                    }
+                } catch (e) {
+                    console.error('pve-nas: cannot inject NAS Mounts tab', e);
+                }
+                return origInsert.call(this, items);
+            };
+            cfgProto.__pvenasInsertNodesPatched = true;
+        }
 
-        initComponent: function () {
+        let proto = window.PVE && PVE.node && PVE.node.Config && PVE.node.Config.prototype;
+        if (!proto || proto.__pvenasNodePatched) {
+            return;
+        }
+        let orig = proto.initComponent;
+        proto.initComponent = function () {
+            this.__pvenasInjectNas = true;
+            return orig.apply(this, arguments);
+        };
+        proto.__pvenasNodePatched = true;
+    }
+
+    function hookLxcResources() {
+        let proto = window.PVE && PVE.lxc && PVE.lxc.RessourceView && PVE.lxc.RessourceView.prototype;
+        if (!proto || proto.__pvenasLxcPatched) {
+            return;
+        }
+        let orig = proto.initComponent;
+        proto.initComponent = function () {
             let me = this;
-            me.callParent();
-
-            let nodename = me.pveSelNode && me.pveSelNode.data && me.pveSelNode.data.node;
-            if (!nodename) {
-                return;
-            }
-
+            let rv = orig.apply(me, arguments);
             try {
-                me.items = [
-                    {
-                        xtype: 'pveNasMountsPanel',
-                        itemId: 'nasMounts',
-                        title: gettext('NAS Mounts'),
-                        iconCls: 'fa fa-hdd-o',
-                        nodename: nodename,
-                    },
-                ];
-                me.insertNodes(me.items);
-                delete me.items;
+                addLxcMenuItems(me);
             } catch (e) {
-                console.error('pve-nas: cannot add node tab', e);
+                console.error('pve-nas: cannot hook container resources', e);
             }
-        },
-    });
+            return rv;
+        };
+        proto.__pvenasLxcPatched = true;
+    }
 
-    Ext.define('PVE.nas.LxcResourcesOverride', {
-        override: 'PVE.lxc.RessourceView',
+    function addLxcMenuItems(me) {
+        let nodename = me.pveSelNode && me.pveSelNode.data && me.pveSelNode.data.node;
+        let vmid = me.pveSelNode && me.pveSelNode.data && me.pveSelNode.data.vmid;
+        if (!nodename || !vmid) {
+            return;
+        }
 
-        initComponent: function () {
-            let me = this;
-            me.callParent();
+        let tbar = me.getDockedItems && me.getDockedItems('toolbar[dock="top"]')[0];
+        let addBtn =
+            tbar &&
+            tbar.items &&
+            tbar.items.items &&
+            tbar.items.items.find(function (it) {
+                return it.menu && Ext.isFunction(it.menu.add);
+            });
+        if (!addBtn) {
+            console.error('pve-nas: Add menu not found in container resources');
+            return;
+        }
 
-            try {
-                let nodename = me.pveSelNode.data.node;
-                let vmid = me.pveSelNode.data.vmid;
-                let tbar = me.getDockedItems('toolbar[dock="top"]')[0];
-                let addBtn =
-                    tbar &&
-                    tbar.items &&
-                    tbar.items.items &&
-                    tbar.items.items.find(function (it) {
-                        return it.menu && it.menu.add;
-                    });
-                if (!addBtn) {
-                    console.error('pve-nas: Add menu not found in lxc resources');
+        addBtn.menu.add({
+            text: L('Mount point (NAS / bind)'),
+            iconCls: 'fa fa-fw fa-hdd-o',
+            handler: function () {
+                Ext.create('PVE.nas.LxcMountDialog', {
+                    autoShow: true,
+                    nodename: nodename,
+                    vmid: vmid,
+                    listeners: {
+                        destroy: function () {
+                            me.reload();
+                        },
+                    },
+                });
+            },
+        });
+
+        addBtn.menu.add({
+            text: L('Edit mount point (NAS / bind)'),
+            iconCls: 'fa fa-fw fa-pencil',
+            handler: function () {
+                let rec =
+                    me.selModel && me.selModel.getSelection && me.selModel.getSelection()[0];
+                if (!rec) {
+                    Ext.Msg.alert(L('Error'), L('Select a mount point entry first'));
                     return;
                 }
-
-                addBtn.menu.add({
-                    text: gettext('Mount point (NAS / bind)'),
-                    iconCls: 'fa fa-fw fa-hdd-o',
-                    handler: function () {
-                        Ext.create('PVE.nas.LxcMountDialog', {
-                            autoShow: true,
-                            nodename: nodename,
-                            vmid: vmid,
-                            listeners: {
-                                destroy: function () {
-                                    me.reload();
-                                },
-                            },
-                        });
+                let key = String(rec.data.key || '');
+                let value = String(rec.data.value || '');
+                if (!/^mp\d+$/.test(key) || value.charAt(0) !== '/') {
+                    Ext.Msg.alert(
+                        L('Info'),
+                        L('Only bind mount points (host paths) can be edited here'),
+                    );
+                    return;
+                }
+                let mp = {};
+                value.split(',').forEach(function (part) {
+                    let m = part.match(/^([a-z_]+)=(.+)$/);
+                    if (m) {
+                        mp[m[1]] = m[2];
+                    } else if (part) {
+                        mp.file = part;
+                    }
+                });
+                Ext.create('PVE.nas.LxcMountDialog', {
+                    autoShow: true,
+                    nodename: nodename,
+                    vmid: vmid,
+                    rec: {
+                        data: {
+                            key: key,
+                            source: mp.file,
+                            target: mp.mp,
+                            ro: mp.ro === '1',
+                            backup: mp.backup === '1',
+                        },
+                        get: function (k) {
+                            return this.data[k];
+                        },
+                    },
+                    listeners: {
+                        destroy: function () {
+                            me.reload();
+                        },
                     },
                 });
+            },
+        });
+    }
 
-                addBtn.menu.add({
-                    text: gettext('Edit mount point (NAS / bind)'),
-                    iconCls: 'fa fa-fw fa-pencil',
-                    handler: function () {
-                        let rec =
-                            me.selModel &&
-                            me.selModel.getSelection &&
-                            me.selModel.getSelection()[0];
-                        if (!rec) {
-                            Ext.Msg.alert(
-                                gettext('Error'),
-                                gettext('Select a mount point entry first'),
-                            );
-                            return;
-                        }
-                        let key = String(rec.data.key || '');
-                        let value = String(rec.data.value || '');
-                        if (!/^mp\d+$/.test(key) || value.charAt(0) !== '/') {
-                            Ext.Msg.alert(
-                                gettext('Info'),
-                                gettext('Only bind mount points (host paths) can be edited here'),
-                            );
-                            return;
-                        }
-                        let mp = {};
-                        value.split(',').forEach(function (part) {
-                            let m = part.match(/^([a-z_]+)=(.+)$/);
-                            if (m) {
-                                mp[m[1]] = m[2];
-                            } else if (part) {
-                                mp.file = part;
-                            }
-                        });
-                        Ext.create('PVE.nas.LxcMountDialog', {
-                            autoShow: true,
-                            nodename: nodename,
-                            vmid: vmid,
-                            rec: {
-                                data: {
-                                    key: key,
-                                    source: mp.file,
-                                    target: mp.mp,
-                                    ro: mp.ro === '1',
-                                    backup: mp.backup === '1',
-                                },
-                                get: function (k) {
-                                    return this.data[k];
-                                },
-                            },
-                            listeners: {
-                                destroy: function () {
-                                    me.reload();
-                                },
-                            },
-                        });
-                    },
-                });
-            } catch (e) {
-                console.error('pve-nas: cannot hook lxc resources', e);
-            }
-        },
-    });
+    hookNodeConfig();
+    hookLxcResources();
 })();

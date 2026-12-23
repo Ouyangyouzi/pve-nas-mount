@@ -529,13 +529,18 @@ sub apply_credentials {
         next if !defined($def->{username}) || !length($def->{username});
 
         $want{"$id.cred"} = 1;
+        # NOTE: mount.cifs (cifs-utils) does not trim whitespace around the
+        # value, so the file MUST use "key=value" without spaces.  With
+        # "password = secret" the leading blank becomes part of the password
+        # and the kernel mount fails with STATUS_LOGON_FAILURE (error 13),
+        # even though smbclient -A (which does trim) works fine.
         my $content = '';
         if (defined($def->{username}) && length($def->{username})) {
-            $content .= "username = $def->{username}\n";
+            $content .= "username=$def->{username}\n";
             # always write a password line, otherwise mount.cifs prompts for one
             my $pw = defined($def->{password}) ? $def->{password} : '';
-            $content .= "password = $pw\n";
-            $content .= "domain = $def->{domain}\n" if defined($def->{domain}) && length($def->{domain});
+            $content .= "password=$pw\n";
+            $content .= "domain=$def->{domain}\n" if defined($def->{domain}) && length($def->{domain});
         }
 
         my $file = cred_path($id);
@@ -682,9 +687,9 @@ sub smb_list {
 
     if (defined($user) && length($user)) {
         $cred = "/tmp/.pve-nas-smb-$$-" . int(rand(1000000));
-        my $content = 'username = ' . check_cred_value('用户名', $user) . "\n";
-        $content .= 'password = ' . check_cred_value('密码', $pass // '') . "\n";
-        $content .= 'domain = ' . check_cred_value('域', $domain) . "\n"
+        my $content = 'username=' . check_cred_value('用户名', $user) . "\n";
+        $content .= 'password=' . check_cred_value('密码', $pass // '') . "\n";
+        $content .= 'domain=' . check_cred_value('域', $domain) . "\n"
             if defined($domain) && length($domain);
         PVE::Tools::file_set_contents($cred, $content, 0600);
         push @cmd, '-A', $cred;
@@ -785,6 +790,9 @@ sub mount_mount {
     $cfg //= load_config();
     my $def = $cfg->{mounts}{$id} or die "挂载点 '$id' 不存在\n";
     my $target = $def->{target};
+
+    # make sure credential files are up to date before mounting
+    apply_credentials($cfg);
 
     ensure_target_dir($target);
 
