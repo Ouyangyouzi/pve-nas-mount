@@ -47,11 +47,16 @@ jobs:
                    usr/share/pve-manager/js/pve-nas.js \
                    usr/lib/pve-nas-mount/backend/bootstrap/PVE/API2.pm \
                    usr/lib/systemd/system/pve-nas-reconcile.timer \
-                   usr/lib/systemd/system/pve-nas-patch.path \
-                   DEBIAN/triggers DEBIAN/postinst DEBIAN/prerm DEBIAN/postrm; do
+                   usr/lib/systemd/system/pve-nas-patch.path; do
             dpkg-deb -c "$deb" | awk '{print $6}' | sed 's|^\./||' | grep -qx "$f" \
               || { echo "missing in deb: $f"; exit 1; }
           done
+          ctrl=$(mktemp -d)
+          dpkg-deb -e "$deb" "$ctrl"
+          for f in control triggers postinst prerm postrm; do
+            test -f "$ctrl/$f" || { echo "missing control file: $f"; exit 1; }
+          done
+          grep -q '^interest' "$ctrl/triggers" || { echo "triggers file looks wrong"; exit 1; }
       - name: upload package artifact
         uses: actions/upload-artifact@v4
         with:
