@@ -1,0 +1,11 @@
+[Unit]
+Description=pve-nas-mount: retry failed or missing network mounts
+Documentation=https://github.com/pve-nas-mount/pve-nas-mount
+After=network-online.target remote-fs.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pve-nas reconcile
+TimeoutStartSec=300
+Nice=10

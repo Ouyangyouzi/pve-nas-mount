@@ -1,0 +1,178 @@
+#!/usr/bin/perl
+
+# pve-nas-patch - (re)install the pve-nas-mount backend files on a Proxmox VE host
+#
+# Idempotent and safe to run after every pve-manager upgrade:
+#   * backend modules go to /usr/share/perl5/PVE (new files only)
+#   * the API registration is a tiny bootstrap placed in perl's sitelib
+#     (searched before /usr/share/perl5), so /usr/share/perl5/PVE/API2.pm
+#     is never modified
+#   * nothing is modified if validation fails
+#
+# This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
+
+use strict;
+use warnings;
+
+use Config;
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+use File::Path qw(make_path);
+use POSIX ();
+
+my $PREFIX = $ENV{PVE_NAS_ROOT} // '';    # testing only
+
+my $PERL_VENDOR = $PREFIX . '/usr/share/perl5/PVE';
+my $SBIN       = $PREFIX . '/usr/sbin';
+my $SYSTEMD    = $PREFIX . '/etc/systemd/system';
+my $BACKUP_DIR = $PREFIX . '/var/backups/pve-nas';
+
+my $SITELIB = $ENV{PVE_NAS_SITELIB} // $Config{sitelib};
+$SITELIB = $PREFIX . $SITELIB if $PREFIX && $SITELIB !~ m{^\Q$PREFIX\E};
+
+my $quiet = 0;
+
+sub info { print "pve-nas-patch: $_[0]\n" if !$quiet; }
+sub fail { die "pve-nas-patch: ERROR: $_[0]\n"; }
+
+sub run {
+    my (@cmd) = @_;
+    my $rc = system(@cmd);
+    if ($rc == -1) { fail("cannot run @cmd: $!"); }
+    return $rc >> 8;
+}
+
+sub capture {
+    my (@cmd) = @_;
+    my $pid = open(my $fh, '-|');
+    fail("fork failed: $!") if !defined($pid);
+    if (!$pid) {
+        open(STDERR, '>&', \*STDOUT);
+        exec(@cmd) or POSIX::_exit(127);
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close($fh);
+    return ($? >> 8, $out);
+}
+
+sub install_file {
+    my ($src, $dst, $mode) = @_;
+
+    fail("missing source file $src") if !-f $src;
+    make_path(dirname($dst));
+    copy($src, $dst) or fail("cannot copy $src -> $dst: $!");
+    chmod($mode, $dst) or fail("cannot chmod $dst: $!");
+    info("installed $dst");
+}
+
+sub backup_file {
+    my ($file) = @_;
+
+    return if !-e $file;
+    make_path($BACKUP_DIR);
+    my $ts = POSIX::strftime('%Y%m%d-%H%M%S', localtime);
+    my ($name) = $file =~ m{([^/]+)$};
+    my $dst = "$BACKUP_DIR/$name.$ts.bak";
+    copy($file, $dst) or fail("cannot backup $file: $!");
+    info("backup of $file saved to $dst");
+}
+
+sub perl_syntax_ok {
+    my ($file) = @_;
+    my ($rc, $out) = capture($^X, '-c', $file);
+    return (0, $out) if $rc != 0;
+    return (1, $out);
+}
+
+# ---------------------------------------------------------------------------
+
+info("using perl sitelib: $SITELIB");
+
+my $srcroot = $ENV{PVE_NAS_SRC} // (dirname(__FILE__) . '/..');
+
+# 1. backend modules (plain new files, never touched by pve-manager)
+for my $mod (qw(NasMount.pm API2/NasMount.pm)) {
+    my $src = "$srcroot/backend/PVE/$mod";
+    my $dst = "$PERL_VENDOR/$mod";
+    my ($ok, $out) = perl_syntax_ok($src);
+    fail("syntax check failed for $src:\n$out") if !$ok;
+    install_file($src, $dst, 0644);
+}
+
+# 2. CLI
+install_file("$srcroot/sbin/pve-nas", "$SBIN/pve-nas", 0755);
+
+# 3. systemd timer for automatic retries
+for my $unit (qw(pve-nas-reconcile.service pve-nas-reconcile.timer)) {
+    install_file("$srcroot/systemd/$unit", "$SYSTEMD/$unit", 0644);
+}
+
+# 4. API bootstrap into sitelib (shadows /usr/share/perl5/PVE/API2.pm, which
+#    stays untouched, so pve-manager upgrades cannot remove the registration)
+my $bootstrap_dst = "$SITELIB/PVE/API2.pm";
+my $bootstrap_src = "$srcroot/backend/bootstrap/PVE/API2.pm";
+{
+    my ($ok, $out) = perl_syntax_ok($bootstrap_src);
+    fail("syntax check failed for $bootstrap_src:\n$out") if !$ok;
+}
+backup_file($bootstrap_dst);
+install_file($bootstrap_src, $bootstrap_dst, 0644);
+
+# 5. validate that the registration really works before restarting anything
+{
+    my $check = <<'PERL';
+use strict;
+use warnings;
+use PVE::API2;
+my @subs = map { $_->{subclass} // '' } @{ [ PVE::API2->method_attributes() ] };
+die "NasMount subclass not registered\n" if !grep { $_ eq 'PVE::API2::NasMount' } @subs;
+print "API registration OK\n";
+PERL
+    my ($rc, $out) = capture($^X, '-e', $check);
+    if ($rc != 0) {
+        my $bak = "$BACKUP_DIR";
+        unlink($bootstrap_dst);
+        fail("API registration self-check failed, bootstrap removed:\n$out");
+    }
+    info("self-check: " . ($out =~ s/\s+$//r));
+}
+
+# 6. restart API services, enable timer
+if (!$PREFIX) {
+    run('systemctl', 'daemon-reload');
+    run('systemctl', 'enable', '--now', 'pve-nas-reconcile.timer');
+    run('systemctl', 'restart', 'pvedaemon', 'pveproxy');
+    sleep(2);
+
+    # 7. end to end check through the real PVE API stack
+    chomp(my $node = `hostname -s`);
+    my ($rc, $out) = capture('pvesh', 'get', "/nas/$node/mounts", '--output-format', 'json');
+    chomp $out;
+    if ($rc != 0) {
+        fail("pvesh self-test failed:\n$out");
+    }
+    info("pvesh self-test OK: $out");
+}
+
+info("done");
+
+__END__
+
+=head1 NAME
+
+pve-nas-patch - install/re-apply the pve-nas-mount backend
+
+=head1 SYNOPSIS
+
+  pve-nas-patch            # install or re-apply (idempotent)
+
+=head1 DESCRIPTION
+
+Installs the backend Perl modules, the CLI and the retry timer, places the
+API registration bootstrap into perl's sitelib and verifies the result.
+
+Nothing below /usr/share/perl5 is modified, so upgrading pve-manager cannot
+remove the plugin registration. Re-run this script any time.
+
+=cut

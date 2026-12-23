@@ -1,0 +1,1078 @@
+package PVE::NasMount;
+
+# PVE::NasMount - core library for the pve-nas-mount plugin
+#
+# Manages host-side NFS / SMB (cifs) mounts for Proxmox VE:
+#   - definitions are stored in /etc/pve/priv/nas-mounts.json
+#   - /etc/fstab only gets a clearly marked, plugin owned block per mount
+#   - SMB credentials are rendered into /etc/nas-credentials/<id>.cred (0600)
+#   - runtime retry state lives in /run/pve-nas/state.json
+#
+# This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
+
+use strict;
+use warnings;
+
+use File::Path qw(make_path);
+use JSON ();
+use POSIX qw(strftime);
+use Time::HiRes ();
+
+use PVE::Tools;
+
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
+
+my $CONFIG_FILE = '/etc/pve/priv/nas-mounts.json';
+my $CONFIG_DIR  = '/etc/pve/priv';
+my $CRED_DIR    = '/etc/nas-credentials';
+my $FSTAB       = '/etc/fstab';
+my $BACKUP_DIR  = '/var/backups/pve-nas';
+my $STATE_DIR   = '/run/pve-nas';
+my $STATE_FILE  = '/run/pve-nas/state.json';
+my $LXC_DIR     = '/etc/pve/lxc';
+
+my $MARK_BEGIN_RE = qr/^# >>> pve-nas-plugin: (\S+) >>>\s*$/;
+my $MARK_END_RE   = qr/^# <<< pve-nas-plugin\b/;
+
+my $ID_RE        = qr/^[a-z][a-z0-9_-]{0,20}$/;
+my $SERVER_RE    = qr/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,253}[A-Za-z0-9])?$/;
+my $NFS_EXPORT_RE = qr/^\/[A-Za-z0-9._\/-]*$/;
+my $SMB_SHARE_RE = qr/^[A-Za-z0-9\$._-]{1,80}$/;
+my $TARGET_RE    = qr/^\/[A-Za-z0-9._\/-]+$/;
+my $OPT_RE       = qr/^[A-Za-z0-9_.-]+(?:=[A-Za-z0-9_.:\/@+=,-]+)?$/;
+
+my $DEFAULT_NFS_OPTIONS  = 'vers=4.2,rw,soft,timeo=15,retrans=2';
+my $DEFAULT_CIFS_OPTIONS = 'vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft';
+
+my @TARGET_BLACKLIST = qw(
+    /etc /usr /bin /sbin /lib /lib32 /lib64 /libx32 /boot /dev /proc /sys
+    /run /root /tmp /var /opt /usr/local/lib/pve-nas
+);
+
+my $MAX_RETRY_DELAY = 900;
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+sub now {
+    return int(Time::HiRes::time());
+}
+
+# run an external command without a shell; never dies on non-zero exit code
+# returns ($exit_code, $stdout, $stderr)
+sub run_cmd {
+    my ($timeout, @cmd) = @_;
+
+    my ($out, $err) = ('', '');
+    my $rc;
+    my $ok = eval {
+        $rc = PVE::Tools::run_command(
+            \@cmd,
+            outfunc => sub { $out .= $_[0] if defined($_[0]) },
+            errfunc => sub { $err .= $_[0] if defined($_[0]) },
+            noerr   => 1,
+            timeout => $timeout,
+        );
+        1;
+    };
+    if (!$ok) {
+        my $e = $@ || "unknown error\n";
+        $e =~ s/\s+$//;
+        return (255, $out, $err . $e);
+    }
+    $rc = 0 if !defined($rc);
+    $out =~ s/\s+$//;
+    $err =~ s/\s+$//;
+    return ($rc, $out, $err);
+}
+
+sub unescape_mount_path {
+    my ($s) = @_;
+    return '' if !defined($s);
+    $s =~ s/\\([0-7]{3})/chr(oct($1))/ge;
+    return $s;
+}
+
+# ---------------------------------------------------------------------------
+# config
+# ---------------------------------------------------------------------------
+
+sub config_file {
+    return $CONFIG_FILE;
+}
+
+sub load_config {
+    my $cfg = { version => 1, mounts => {} };
+
+    my $data = eval { PVE::Tools::file_get_contents($CONFIG_FILE) };
+    return $cfg if $@ || !defined($data);
+    $data =~ s/^\s+|\s+$//g;
+    return $cfg if !length($data);
+
+    my $decoded = eval { JSON::decode_json($data) };
+    die "无法解析配置文件 $CONFIG_FILE: $@\n" if $@;
+    die "配置文件 $CONFIG_FILE 格式错误（顶层必须是对象）\n" if ref($decoded) ne 'HASH';
+
+    $cfg = $decoded;
+    $cfg->{mounts} = {} if ref($cfg->{mounts}) ne 'HASH';
+    $cfg->{version} = 1 if !defined($cfg->{version});
+    return $cfg;
+}
+
+sub save_config {
+    my ($cfg) = @_;
+
+    make_path($CONFIG_DIR) if !-d $CONFIG_DIR;
+    my $json = JSON->new->canonical(1)->pretty(1)->encode($cfg);
+    PVE::Tools::file_set_contents($CONFIG_FILE, $json, 0600);
+}
+
+# ---------------------------------------------------------------------------
+# runtime state (retry bookkeeping, pause flag)
+# ---------------------------------------------------------------------------
+
+sub load_state {
+    my $state = {};
+
+    my $data = eval { PVE::Tools::file_get_contents($STATE_FILE) };
+    return $state if $@ || !defined($data) || $data !~ /\S/;
+
+    my $decoded = eval { JSON::decode_json($data) };
+    $state = $decoded if !$@ && ref($decoded) eq 'HASH';
+    return $state;
+}
+
+sub save_state {
+    my ($state) = @_;
+
+    make_path($STATE_DIR) if !-d $STATE_DIR;
+    my $json = JSON->new->canonical(1)->encode($state);
+    eval { PVE::Tools::file_set_contents($STATE_FILE, $json, 0644) };
+    return;
+}
+
+sub set_mount_paused {
+    my ($id, $paused) = @_;
+
+    my $state = load_state();
+    my $st = $state->{$id} ||= {};
+    $st->{paused} = $paused ? 1 : 0;
+    save_state($state);
+}
+
+sub clear_mount_state {
+    my ($id) = @_;
+
+    my $state = load_state();
+    if (exists($state->{$id})) {
+        delete $state->{$id};
+        save_state($state);
+    }
+}
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+
+sub check_id {
+    my ($id) = @_;
+
+    die "无效的挂载点 ID '$id'（只能用小写字母开头，可含字母、数字、下划线和 -，最长 21 字符）\n"
+        if !defined($id) || $id !~ $ID_RE;
+    return $id;
+}
+
+sub check_server {
+    my ($server) = @_;
+
+    die "无效的服务器地址 '$server'\n"
+        if !defined($server) || $server !~ $SERVER_RE;
+    return $server;
+}
+
+sub check_target {
+    my ($target) = @_;
+
+    die "挂载目录不能为空\n" if !defined($target) || !length($target);
+    die "挂载目录必须是绝对路径: '$target'\n" if $target !~ m{^/};
+    die "挂载目录包含非法字符: '$target'\n" if $target !~ $TARGET_RE;
+    die "挂载目录不能包含 '..': '$target'\n" if $target =~ m{(^|/)\.\.(/|$)};
+
+    $target =~ s{/+}{/}g;
+    $target =~ s{/$}{} if length($target) > 1;
+
+    die "挂载目录不能是根目录 '/'\n" if $target eq '/';
+
+    for my $bad (@TARGET_BLACKLIST) {
+        die "挂载目录不能位于系统目录 $bad 下: '$target'\n"
+            if $target eq $bad || index($target, "$bad/") == 0;
+    }
+    return $target;
+}
+
+sub check_export {
+    my ($export) = @_;
+
+    die "NFS 导出路径不能为空\n" if !defined($export) || !length($export);
+    die "无效的 NFS 导出路径 '$export'（必须以 / 开头，不能包含空格）\n"
+        if $export !~ $NFS_EXPORT_RE;
+    return $export;
+}
+
+sub check_share {
+    my ($share) = @_;
+
+    die "SMB 共享名不能为空\n" if !defined($share) || !length($share);
+    die "无效的 SMB 共享名 '$share'\n" if $share !~ $SMB_SHARE_RE;
+    return $share;
+}
+
+sub check_options {
+    my ($options) = @_;
+
+    $options //= '';
+    $options =~ s/^\s+|\s+$//g;
+    return '' if !length($options);
+
+    my @parts;
+    for my $p (split(/,/, $options)) {
+        $p =~ s/^\s+|\s+$//g;
+        next if !length($p);
+        die "无效的挂载选项 '$p'（只允许 key 或 key=value，字符限于字母数字和 _ . - : / @ + =）\n"
+            if $p !~ $OPT_RE;
+        my ($k) = split(/=/, $p, 2);
+        die "挂载选项 '$k' 由插件自动管理，请不要手动填写\n"
+            if $k =~ m/^(?:credentials|_netdev|nofail|x-systemd\..*)$/;
+        push @parts, $p;
+    }
+    return join(',', @parts);
+}
+
+sub check_cred_value {
+    my ($name, $value) = @_;
+
+    $value //= '';
+    die "$name 不能包含换行符或 NUL\n" if $value =~ /[\r\n\0]/;
+    return $value;
+}
+
+# validate + normalize a complete mount definition
+# $old is the previous definition (used to keep a stored password when not changed)
+sub normalize_mount {
+    my ($id, $cand, $old) = @_;
+
+    check_id($id);
+    $cand //= {};
+    $old //= {};
+
+    my %n;
+
+    my $type = $cand->{type} // $old->{type} // 'nfs';
+    die "不支持的类型 '$type'（只支持 nfs 或 cifs）\n" if $type ne 'nfs' && $type ne 'cifs';
+    $n{type} = $type;
+
+    $n{server} = check_server($cand->{server} // $old->{server} // '');
+    $n{target} = check_target($cand->{target} // $old->{target} // '');
+
+    if ($type eq 'nfs') {
+        $n{export} = check_export($cand->{export} // $old->{export} // '');
+        my $opts = $cand->{options};
+        $opts = defined($opts) ? $opts : (($old->{type} // '') eq 'nfs' ? ($old->{options} // '') : $DEFAULT_NFS_OPTIONS);
+        $n{options} = check_options($opts);
+    } else {
+        $n{share} = check_share($cand->{share} // $old->{share} // '');
+        my $user = $cand->{username} // $old->{username};
+        $n{username} = check_cred_value('用户名', $user) if defined($user) && length($user);
+        my $domain = $cand->{domain} // $old->{domain};
+        $n{domain} = check_cred_value('域', $domain) if defined($domain) && length($domain);
+        my $pw = $cand->{password};
+        $pw = $old->{password} if !defined($pw) || !length($pw);
+        $n{password} = check_cred_value('密码', $pw) if defined($pw);
+        my $opts = $cand->{options};
+        $opts = defined($opts) ? $opts : (($old->{type} // '') eq 'cifs' ? ($old->{options} // '') : $DEFAULT_CIFS_OPTIONS);
+        $n{options} = check_options($opts);
+    }
+
+    for my $flag (qw(enabled netdev nofail automount)) {
+        my $default = $flag eq 'automount' ? 0 : 1;
+        my $v = $cand->{$flag};
+        $v = $old->{$flag} if !defined($v);
+        $v = $default if !defined($v);
+        $n{$flag} = $v ? 1 : 0;
+    }
+
+    my $retry = $cand->{retry} // $old->{retry} // {};
+    $retry = {} if ref($retry) ne 'HASH';
+    my $r_enabled = $retry->{enabled};
+    $r_enabled = 1 if !defined($r_enabled);
+    my $r_interval = int($retry->{interval} // 30);
+    my $r_max = int($retry->{max} // 0);
+    $r_interval = 5 if $r_interval < 5;
+    $r_interval = 3600 if $r_interval > 3600;
+    $r_max = 0 if $r_max < 0;
+    $r_max = 1000 if $r_max > 1000;
+    $n{retry} = {
+        enabled  => $r_enabled ? 1 : 0,
+        interval => $r_interval,
+        max      => $r_max,
+    };
+
+    if (defined(my $comment = $cand->{comment})) {
+        $comment =~ s/[\r\n]+/ /g;
+        $comment =~ s/^\s+|\s+$//g;
+        $n{comment} = $comment if length($comment);
+    }
+
+    return \%n;
+}
+
+# ---------------------------------------------------------------------------
+# fstab rendering
+# ---------------------------------------------------------------------------
+
+sub source_string {
+    my ($def) = @_;
+
+    return $def->{type} eq 'cifs'
+        ? "//$def->{server}/$def->{share}"
+        : "$def->{server}:$def->{export}";
+}
+
+sub cred_path {
+    my ($id) = @_;
+
+    return "$CRED_DIR/$id.cred";
+}
+
+sub mount_options_string {
+    my ($id, $def) = @_;
+
+    my (@opts, %seen);
+    my $push = sub {
+        my ($opt) = @_;
+        my ($key) = split(/=/, $opt, 2);
+        return if $seen{$key}++;
+        push @opts, $opt;
+    };
+
+    $push->("credentials=" . cred_path($id)) if $def->{type} eq 'cifs';
+
+    for my $p (split(/,/, ($def->{options} // ''))) {
+        next if !length($p);
+        $push->($p);
+    }
+
+    $push->('x-systemd.automount') if $def->{automount};
+    $push->('_netdev')             if $def->{netdev};
+    $push->('nofail')              if $def->{nofail};
+
+    return join(',', @opts);
+}
+
+sub fstab_line {
+    my ($id, $def) = @_;
+
+    my $fstype = $def->{type} eq 'cifs' ? 'cifs' : 'nfs';
+    return join(
+        ' ',
+        source_string($def),
+        $def->{target},
+        $fstype,
+        mount_options_string($id, $def),
+        '0',
+        '0',
+    );
+}
+
+sub read_fstab_lines {
+    my $data = PVE::Tools::file_get_contents($FSTAB);
+    return [ split(/\n/, $data, -1) ];
+}
+
+# build the new /etc/fstab content: everything the user wrote stays untouched,
+# all plugin owned blocks are regenerated from the current config
+sub render_fstab {
+    my ($cfg) = @_;
+
+    my $lines = read_fstab_lines();
+
+    my @keep;
+    my $in_block = 0;
+    for my $line (@$lines) {
+        if ($line =~ $MARK_BEGIN_RE) {
+            $in_block = 1;
+            next;
+        }
+        if ($line =~ $MARK_END_RE) {
+            $in_block = 0;
+            next;
+        }
+        next if $in_block;
+        push @keep, $line;
+    }
+    pop @keep while @keep && $keep[-1] =~ /^\s*$/;
+
+    my %by_target;
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+        next if !$def->{target};
+        $by_target{ $def->{target} } = $id;
+    }
+
+    for my $line (@keep) {
+        next if $line =~ /^\s*#/ || $line !~ /\S/;
+        my @f = split(/\s+/, $line);
+        next if @f < 2;
+        if (exists($by_target{ $f[1] })) {
+            my $id = $by_target{ $f[1] };
+            die "fstab 中已存在非托管条目把 $f[0] 挂载到 $f[1]，与插件配置 '$id' 冲突。"
+                . "请先从 /etc/fstab 删除该行或在插件里换一个挂载目录。\n";
+        }
+    }
+
+    my @out = @keep;
+    push @out, '' if @out;
+
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+        next if ($def->{enabled} // 1) == 0;
+        push @out, "# >>> pve-nas-plugin: $id >>>";
+        push @out, fstab_line($id, $def);
+        push @out, '# <<< pve-nas-plugin';
+    }
+
+    return join("\n", @out) . "\n";
+}
+
+sub apply_fstab {
+    my ($cfg) = @_;
+
+    my $new = render_fstab($cfg);
+    my $old = PVE::Tools::file_get_contents($FSTAB);
+    return 0 if $new eq $old;
+
+    make_path($BACKUP_DIR) if !-d $BACKUP_DIR;
+    my $ts = strftime('%Y%m%d-%H%M%S', localtime);
+    PVE::Tools::file_set_contents("$BACKUP_DIR/fstab.$ts.bak", $old, 0600);
+
+    my $tmp = "/tmp/.pve-nas-fstab.$$";
+    PVE::Tools::file_set_contents($tmp, $new, 0644);
+    my ($rc, $out, $err) = run_cmd(15, 'findmnt', '--verify', '--tab-file', $tmp);
+    unlink $tmp;
+    if ($rc != 0) {
+        my $msg = $err || $out || "exit $rc";
+        die "fstab 校验失败，未写入任何修改：\n$msg\n";
+    }
+
+    PVE::Tools::file_set_contents($FSTAB, $new, 0644);
+    run_cmd(20, 'systemctl', 'daemon-reload');
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# SMB credentials
+# ---------------------------------------------------------------------------
+
+sub apply_credentials {
+    my ($cfg) = @_;
+
+    make_path($CRED_DIR) if !-d $CRED_DIR;
+    chmod 0700, $CRED_DIR;
+
+    my %want;
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+        next if $def->{type} ne 'cifs';
+
+        $want{"$id.cred"} = 1;
+        my $content = '';
+        $content .= "username = $def->{username}\n" if defined($def->{username}) && length($def->{username});
+        $content .= "password = $def->{password}\n" if defined($def->{password});
+        $content .= "domain = $def->{domain}\n" if defined($def->{domain}) && length($def->{domain});
+
+        my $file = cred_path($id);
+        PVE::Tools::file_set_contents($file, $content, 0600);
+        chmod 0600, $file;
+    }
+
+    if (opendir(my $dh, $CRED_DIR)) {
+        for my $f (readdir($dh)) {
+            next if $f !~ /\.cred$/;
+            next if $want{$f};
+            unlink "$CRED_DIR/$f";
+        }
+        closedir($dh);
+    }
+}
+
+# ---------------------------------------------------------------------------
+# runtime inspection
+# ---------------------------------------------------------------------------
+
+# returns { target => { source, fstype, options } }
+sub mounted_targets {
+    my %res;
+    open(my $fh, '<', '/proc/mounts') or die "无法读取 /proc/mounts: $!\n";
+    while (my $line = <$fh>) {
+        chomp $line;
+        my ($src, $target, $fstype, $opts) = split(/\s+/, $line);
+        next if !defined($target);
+        $res{ unescape_mount_path($target) } = {
+            source  => unescape_mount_path($src // ''),
+            fstype  => $fstype // '',
+            options => unescape_mount_path($opts // ''),
+        };
+    }
+    close($fh);
+    return \%res;
+}
+
+sub target_usage {
+    my ($target) = @_;
+
+    my ($rc, $out) = run_cmd(5, 'df', '-P', '-B1', $target);
+    return undef if $rc != 0;
+    my @lines = split(/\n/, $out);
+    return undef if @lines < 2;
+    my @f = split(/\s+/, $lines[-1]);
+    return undef if @f < 6 || $f[1] !~ /^\d+$/;
+    return { size => int($f[1]), used => int($f[2]), avail => int($f[3]) };
+}
+
+# containers referencing a host path as bind mount
+sub lxc_references {
+    my ($target) = @_;
+
+    my @res;
+    return \@res if !-d $LXC_DIR;
+    opendir(my $dh, $LXC_DIR) or return \@res;
+
+    for my $file (sort readdir($dh)) {
+        next if $file !~ /^(\d+)\.conf$/;
+        my $vmid = int($1);
+        my $data = eval { PVE::Tools::file_get_contents("$LXC_DIR/$file") };
+        next if !defined($data);
+
+        for my $line (split(/\n/, $data)) {
+            next if $line !~ /^(mp\d+):\s*(.+)$/;
+            my ($mp, $val) = ($1, $2);
+            my ($src) = split(/,/, $val);
+            $src //= '';
+            next if index($src, $target) != 0;
+            next if length($src) > length($target) && substr($src, length($target), 1) ne '/';
+
+            my $status = 'unknown';
+            my ($rc, $out) = run_cmd(5, 'pct', 'status', $vmid);
+            $status = $1 if $rc == 0 && $out =~ /status:\s*(\S+)/;
+            push @res, { vmid => $vmid, mp => $mp, source => $src, status => $status };
+        }
+    }
+    closedir($dh);
+    return \@res;
+}
+
+# ---------------------------------------------------------------------------
+# discovery / connection tests
+# ---------------------------------------------------------------------------
+
+sub discover_nfs {
+    my ($server) = @_;
+
+    check_server($server);
+    my ($rc, $out, $err) = run_cmd(15, 'showmount', '-e', $server);
+    if ($rc != 0) {
+        my $msg = $err || $out || "exit $rc";
+        die "showmount -e $server 失败: $msg\n";
+    }
+
+    my @items;
+    for my $line (split(/\n/, $out)) {
+        next if $line !~ m{^\s*(/\S+)};
+        push @items, { export => $1 };
+    }
+    return \@items;
+}
+
+sub smb_list {
+    my ($server, $user, $pass, $domain) = @_;
+
+    check_server($server);
+    my @cmd = ('smbclient', '-L', "//$server", '-g');
+    my $cred;
+
+    if (defined($user) && length($user)) {
+        $cred = "/tmp/.pve-nas-smb-$$-" . int(rand(1000000));
+        my $content = 'username = ' . check_cred_value('用户名', $user) . "\n";
+        $content .= 'password = ' . check_cred_value('密码', $pass // '') . "\n";
+        $content .= 'domain = ' . check_cred_value('域', $domain) . "\n"
+            if defined($domain) && length($domain);
+        PVE::Tools::file_set_contents($cred, $content, 0600);
+        push @cmd, '-A', $cred;
+    } else {
+        push @cmd, '-N';
+    }
+
+    my ($rc, $out, $err) = run_cmd(20, @cmd);
+    unlink $cred if defined($cred);
+
+    if ($rc != 0) {
+        my $msg = $err || $out || "exit $rc";
+        $msg =~ s/\s+/ /g;
+        die "连接 SMB 服务器 //$server 失败: $msg\n";
+    }
+
+    my @shares;
+    for my $line (split(/\n/, $out)) {
+        next if $line !~ /^Disk\|([^|]+)\|/;
+        my $name = $1;
+        next if $name eq 'IPC$';
+        push @shares, { share => $name };
+    }
+    return \@shares;
+}
+
+# test connectivity / credentials without saving anything
+sub test_connection {
+    my ($params) = @_;
+
+    my $type = $params->{type} // 'nfs';
+    my $server = check_server($params->{server} // '');
+
+    if ($type eq 'nfs') {
+        my $items = discover_nfs($server);
+        my $export = $params->{export};
+        if (defined($export) && length($export)) {
+            my $found = (grep { $_->{export} eq $export } @$items) ? 1 : 0;
+            return {
+                ok      => $found,
+                type    => 'nfs',
+                items   => $items,
+                message => $found
+                    ? "连接成功，导出路径 $export 存在"
+                    : "连接成功，但服务器上没有导出 $export",
+            };
+        }
+        return {
+            ok      => (@$items ? 1 : 0),
+            type    => 'nfs',
+            items   => $items,
+            message => (@$items ? "连接成功" : "连接成功，但没有发现任何导出路径"),
+        };
+    } elsif ($type eq 'cifs') {
+        my $shares = smb_list($server, $params->{username}, $params->{password}, $params->{domain});
+        my $share = $params->{share};
+        if (defined($share) && length($share)) {
+            my $found = (grep { $_->{share} eq $share } @$shares) ? 1 : 0;
+            return {
+                ok      => $found,
+                type    => 'cifs',
+                items   => $shares,
+                message => $found
+                    ? "认证成功，共享 $share 存在"
+                    : "认证成功，但没有找到共享 $share",
+            };
+        }
+        return { ok => 1, type => 'cifs', items => $shares, message => "认证成功" };
+    }
+    die "不支持的类型 '$type'\n";
+}
+
+# ---------------------------------------------------------------------------
+# mount / unmount
+# ---------------------------------------------------------------------------
+
+sub ensure_target_dir {
+    my ($target) = @_;
+
+    return if -d $target;
+    die "$target 已存在但不是目录\n" if -e $target;
+
+    my $err;
+    make_path($target, { mode => 0755, error => \$err });
+    if ($err && @$err) {
+        my @msgs;
+        for my $e (@$err) {
+            push @msgs, map { "$_: $e->{$_}" } sort keys %$e;
+        }
+        die "无法创建挂载目录 $target: " . join('; ', @msgs) . "\n";
+    }
+    die "无法创建挂载目录 $target\n" if !-d $target;
+}
+
+sub mount_mount {
+    my ($id, $cfg) = @_;
+
+    $cfg //= load_config();
+    my $def = $cfg->{mounts}{$id} or die "挂载点 '$id' 不存在\n";
+    my $target = $def->{target};
+
+    ensure_target_dir($target);
+
+    my $mounted = mounted_targets();
+    my $want = source_string($def);
+    if (my $cur = $mounted->{$target}) {
+        if ($cur->{source} eq $want) {
+            clear_mount_state($id);
+            return { id => $id, mounted => 1, changed => 0 };
+        }
+        die "目标 $target 当前挂载的是 $cur->{source}，与配置的 $want 不一致，请先卸载\n";
+    }
+
+    my ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+    if ($rc != 0) {
+        my $msg = $err || $out || "exit $rc";
+        $msg =~ s/\s+/ /g;
+        die "挂载 $target 失败: $msg\n";
+    }
+
+    clear_mount_state($id);
+    return { id => $id, mounted => 1, changed => 1 };
+}
+
+sub unmount_mount {
+    my ($id) = @_;
+
+    my $cfg = load_config();
+    my $def = $cfg->{mounts}{$id} or die "挂载点 '$id' 不存在\n";
+    my $target = $def->{target};
+
+    my $mounted = mounted_targets();
+    my $cur = $mounted->{$target};
+    return { id => $id, mounted => 0, changed => 0 } if !$cur;
+
+    my $want = source_string($def);
+    if ($cur->{source} ne $want) {
+        die "目标 $target 当前挂载的是 $cur->{source}，不是插件管理的 $want，拒绝卸载\n";
+    }
+
+    my ($rc, $out, $err) = run_cmd(30, 'umount', $target);
+    if ($rc != 0) {
+        my $msg = $err || $out || "exit $rc";
+        $msg =~ s/\s+/ /g;
+        die "卸载 $target 失败: $msg\n";
+    }
+
+    set_mount_paused($id, 1);
+    return { id => $id, mounted => 0, changed => 1 };
+}
+
+# ---------------------------------------------------------------------------
+# high level operations
+# ---------------------------------------------------------------------------
+
+sub apply_all {
+    my ($cfg) = @_;
+
+    $cfg //= load_config();
+    apply_credentials($cfg);
+    return apply_fstab($cfg);
+}
+
+sub list_mounts {
+    my $cfg = load_config();
+    my $mounted = mounted_targets();
+    my $state = load_state();
+
+    my @res;
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+
+        my %item = %$def;
+        delete $item{password};
+
+        $item{id} = $id;
+        $item{has_password} = (defined($def->{password}) && length($def->{password})) ? 1 : 0;
+        $item{source_expected} = source_string($def);
+
+        my $cur = $mounted->{ $def->{target} };
+        if ($cur) {
+            $item{mounted} = 1;
+            $item{source} = $cur->{source};
+            $item{fstype} = $cur->{fstype};
+            $item{mount_options} = $cur->{options};
+            $item{source_matches} = ($cur->{source} eq $item{source_expected}) ? 1 : 0;
+            my $u = target_usage($def->{target});
+            if ($u) {
+                $item{size} = $u->{size};
+                $item{used} = $u->{used};
+                $item{avail} = $u->{avail};
+            }
+        } else {
+            $item{mounted} = 0;
+        }
+
+        my $st = $state->{$id} || {};
+        $item{paused} = $st->{paused} ? 1 : 0;
+        $item{retry_attempts} = $st->{attempts} // 0;
+        $item{gaveup} = $st->{gaveup} ? 1 : 0;
+        $item{last_error} = $st->{last_error} if defined($st->{last_error});
+        $item{next_retry} = $st->{next} if $st->{next};
+
+        push @res, \%item;
+    }
+    return \@res;
+}
+
+sub update_mount {
+    my ($id, $params) = @_;
+
+    check_id($id);
+    $params //= {};
+
+    my $old_cfg = load_config();
+    my $old = $old_cfg->{mounts}{$id};
+    my $is_new = $old ? 0 : 1;
+
+    my %cand;
+    if ($old) {
+        %cand = %$old;
+    } else {
+        $cand{type} = 'nfs';
+    }
+    for my $k (qw(type server export share target options comment)) {
+        next if !exists($params->{$k});
+        if (defined($params->{$k})) { $cand{$k} = $params->{$k}; } else { delete $cand{$k}; }
+    }
+    for my $k (qw(enabled netdev nofail automount)) {
+        $cand{$k} = $params->{$k} ? 1 : 0 if exists($params->{$k});
+    }
+    for my $k (qw(username domain)) {
+        next if !exists($params->{$k});
+        if (defined($params->{$k}) && length($params->{$k})) { $cand{$k} = $params->{$k}; } else { delete $cand{$k}; }
+    }
+    # an empty password field means "keep the stored password"
+    if (exists($params->{password}) && defined($params->{password}) && length($params->{password})) {
+        $cand{password} = $params->{password};
+    }
+
+    my $retry = $cand{retry};
+    $retry = {} if ref($retry) ne 'HASH';
+    $retry->{enabled} = $params->{retry_enabled} ? 1 : 0 if exists($params->{retry_enabled});
+    $retry->{interval} = int($params->{retry_interval}) if exists($params->{retry_interval}) && defined($params->{retry_interval});
+    $retry->{max} = int($params->{retry_max}) if exists($params->{retry_max}) && defined($params->{retry_max});
+    $cand{retry} = $retry;
+
+    my $def = normalize_mount($id, \%cand, $old);
+
+    # changing type away from cifs drops stored credentials
+    if ($def->{type} eq 'nfs') {
+        delete $def->{username};
+        delete $def->{password};
+        delete $def->{domain};
+        delete $def->{share};
+    } else {
+        delete $def->{export};
+    }
+
+    # changing the target while the old target is mounted: free it first
+    if ($old && $old->{target} && $old->{target} ne $def->{target}) {
+        my $mounted = mounted_targets();
+        if ($mounted->{ $old->{target} }) {
+            my $refs = lxc_references($old->{target});
+            if (@$refs) {
+                my $list = join(', ', map { "CT $_->{vmid}" } @$refs);
+                die "旧挂载目录 $old->{target} 被容器引用（$list），请先移除容器内的挂载点\n";
+            }
+            my ($rc, $out, $err) = run_cmd(30, 'umount', $old->{target});
+            if ($rc != 0) {
+                my $msg = $err || $out || "exit $rc";
+                die "旧挂载目录 $old->{target} 无法卸载: $msg\n";
+            }
+        }
+    }
+
+    my $new_cfg = {
+        version => $old_cfg->{version} // 1,
+        mounts  => { %{ $old_cfg->{mounts} }, $id => $def },
+    };
+
+    # render fstab / credentials first; restore old state on any failure
+    my $ok = eval {
+        apply_credentials($new_cfg);
+        apply_fstab($new_cfg);
+        1;
+    };
+    if (!$ok) {
+        my $e = $@ || "unknown error\n";
+        eval {
+            apply_credentials($old_cfg);
+            apply_fstab($old_cfg);
+        };
+        die $e;
+    }
+    save_config($new_cfg);
+
+    clear_mount_state($id);
+
+    my $result = {
+        id      => $id,
+        created => $is_new ? 1 : 0,
+        changed => 1,
+        mounted => 0,
+    };
+
+    # if the target currently carries a different source (server / export / share
+    # changed), free it first so the new definition can be mounted
+    my $warn;
+    my $mounted = mounted_targets();
+    if (my $cur = $mounted->{ $def->{target} }) {
+        my $want = source_string($def);
+        if ($cur->{source} ne $want) {
+            my ($rc, $out, $err) = run_cmd(30, 'umount', $def->{target});
+            if ($rc != 0) {
+                my $msg = $err || $out || "exit $rc";
+                $msg =~ s/\s+/ /g;
+                $warn = "目标 $def->{target} 仍挂载着旧来源 $cur->{source}，无法切换到新配置: $msg";
+            }
+        }
+    }
+
+    if ($def->{enabled}) {
+        if (defined $warn) {
+            $result->{warning} = $warn;
+        } else {
+            my $mres = eval { mount_mount($id, $new_cfg) };
+            if ($@) {
+                my $e = $@;
+                $e =~ s/\s+$//;
+                $result->{warning} = $e;
+            } else {
+                $result->{mounted} = 1;
+            }
+        }
+    }
+
+    return $result;
+}
+
+sub delete_mount {
+    my ($id) = @_;
+
+    check_id($id);
+    my $old_cfg = load_config();
+    my $def = $old_cfg->{mounts}{$id} or die "挂载点 '$id' 不存在\n";
+
+    my $mounted = mounted_targets();
+    if ($mounted->{ $def->{target} }) {
+        die "挂载点 $id 的目标 $def->{target} 仍处于挂载状态，请先卸载\n";
+    }
+
+    my $refs = lxc_references($def->{target});
+    if (@$refs) {
+        my $list = join(', ', map { "CT $_->{vmid}($_->{mp})" } @$refs);
+        die "挂载目录 $def->{target} 仍被容器引用: $list，请先移除这些挂载点\n";
+    }
+
+    my $new_cfg = {
+        version => $old_cfg->{version} // 1,
+        mounts  => { %{ $old_cfg->{mounts} } },
+    };
+    delete $new_cfg->{mounts}{$id};
+
+    my $ok = eval {
+        apply_credentials($new_cfg);
+        apply_fstab($new_cfg);
+        1;
+    };
+    if (!$ok) {
+        my $e = $@ || "unknown error\n";
+        eval {
+            apply_credentials($old_cfg);
+            apply_fstab($old_cfg);
+        };
+        die $e;
+    }
+    save_config($new_cfg);
+    clear_mount_state($id);
+
+    return { id => $id, deleted => 1 };
+}
+
+# ---------------------------------------------------------------------------
+# retry logic (called from systemd timer)
+# ---------------------------------------------------------------------------
+
+sub reconcile {
+    my $cfg = load_config();
+    my $state = load_state();
+    my $mounted = mounted_targets();
+    my @log;
+    my $state_changed = 0;
+
+    for my $id (sort keys %{ $cfg->{mounts} }) {
+        my $def = $cfg->{mounts}{$id};
+        next if ($def->{enabled} // 1) == 0;
+
+        my $retry = $def->{retry} || {};
+        next if defined($retry->{enabled}) && !$retry->{enabled};
+
+        my $target = $def->{target};
+        my $st = $state->{$id} ||= {};
+
+        if ($mounted->{$target}) {
+            if (keys %$st) {
+                delete $state->{$id};
+                $state_changed = 1;
+            }
+            next;
+        }
+
+        next if $st->{paused};
+        next if $st->{gaveup};
+
+        my $now = now();
+        next if $st->{next} && $now < $st->{next};
+
+        my ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+        $state_changed = 1;
+
+        if ($rc == 0) {
+            delete $state->{$id};
+            push @log, "$id: mounted $target";
+            next;
+        }
+
+        my $msg = $err || $out || "exit $rc";
+        $msg =~ s/\s+/ /g;
+        $st->{attempts} = ($st->{attempts} // 0) + 1;
+        $st->{last_try} = $now;
+        $st->{last_error} = $msg;
+
+        my $interval = int($retry->{interval} // 30);
+        $interval = 5 if $interval < 5;
+        my $delay = $interval * (2**($st->{attempts} - 1));
+        $delay = $MAX_RETRY_DELAY if $delay > $MAX_RETRY_DELAY;
+        $st->{next} = $now + $delay;
+
+        my $max = int($retry->{max} // 0);
+        if ($max > 0 && $st->{attempts} >= $max) {
+            $st->{gaveup} = 1;
+            push @log, "$id: mount $target failed ($msg); giving up after $st->{attempts} attempts";
+        } else {
+            push @log, "$id: mount $target failed ($msg); attempt $st->{attempts}, next retry in ${delay}s";
+        }
+    }
+
+    save_state($state) if $state_changed;
+    return \@log;
+}
+
+1;
+
+__END__
+
+=encoding utf-8
+
+=head1 NAME
+
+PVE::NasMount - NFS/SMB mount management for Proxmox VE
+
+=head1 DESCRIPTION
+
+Core library of the pve-nas-mount plugin. See the API module
+C<PVE::API2::NasMount> and the C<pve-nas> CLI.
+
+=cut

@@ -1,0 +1,11 @@
+[Unit]
+Description=pve-nas-mount: periodic retry for network mounts
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=5s
+Unit=pve-nas-reconcile.service
+
+[Install]
+WantedBy=timers.target

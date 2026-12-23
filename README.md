@@ -1,0 +1,117 @@
+# pve-nas-mount
+
+Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
+
+> 状态：**M1（后端 + CLI + API）代码已完成并通过 83 项本地单元测试**，尚未在实际 PVE 主机上部署验证；M2（LXC 挂载点 API）、M3（前端 JS + 注入）、M4（打包 / 一键安装）待做。
+
+## 功能
+
+- 任意修改 NFS 的服务器 / 导出路径，SMB 的服务器 / 共享名，挂载目录，挂载参数
+- SMB 直接填用户名密码，保存前可点"测试认证"验证
+- 添加时自动探测服务器上的导出路径（`showmount -e`）或共享（`smbclient -L`）
+- 挂载规则可选：快速失败（`soft,timeo=15,retrans=2`）/ 稳定（`hard`）/ 自动按需（`x-systemd.automount`），`_netdev`、`nofail` 独立开关
+- **自动重试**：挂载失败的条目由 systemd timer 按配置的间隔、次数重试（指数退避），可在界面上调整
+- 删除 / 卸载保护：被容器 `mpN` 引用的挂载目录不允许卸载或删除，并列出是哪个容器
+- `/etc/fstab` 只修改插件自己的托管块（`# >>> pve-nas-plugin: <id> >>> ... # <<< pve-nas-plugin`），你手写的条目一个字节都不动
+- 每次修改 fstab 前备份到 `/var/backups/pve-nas/`，并先通过 `findmnt --verify` 校验，失败自动回滚
+
+## 升级安全性
+
+| 文件 | pve-manager 升级时 | 处理方式 |
+|---|---|---|
+| `/usr/share/pve-manager/index.html.tpl` | 被覆盖 | dpkg trigger + systemd path unit 自动重插一行 `<script>`（M3） |
+| `/usr/share/perl5/PVE/API2.pm` | 被覆盖 | **完全不修改**。API 注册写在 perl sitelib 的 `PVE/API2.pm` 引导文件里，它先加载原版再追加注册 |
+| `/usr/share/perl5/PVE/NasMount.pm` 等新文件 | 不受影响 | 不属于任何 PVE 包 |
+| `/etc/pve/priv/nas-mounts.json`、`/etc/fstab` 托管块、`/etc/nas-credentials/`、`/etc/systemd/system/pve-container@*.d/` | 不受影响 | 插件自己的数据 |
+
+## 架构
+
+```
+浏览器 ExtJS (M3)
+   │  PVE 自带 ticket / CSRF / RBAC
+   ▼
+pveproxy ── /api2/json/nas/{node}/...
+   │        PVE::API2::NasMount  ← 引导文件注册到 PVE::API2
+   ▼
+PVE::NasMount（核心库）
+   ├─ /etc/pve/priv/nas-mounts.json      定义（含 SMB 凭据，root 0600）
+   ├─ /etc/nas-credentials/<id>.cred     mount.cifs 用的凭据文件
+   ├─ /etc/fstab 托管块                  每个启用条目一个块
+   ├─ /run/pve-nas/state.json            重试计数 / 暂停标记
+   └─ mount / umount / showmount / smbclient / pct
+```
+
+### 仓库结构
+
+```
+backend/PVE/NasMount.pm              核心库
+backend/PVE/API2/NasMount.pm         REST API
+backend/bootstrap/PVE/API2.pm        安装到 perl sitelib 的引导文件（不改原版 API2.pm）
+sbin/pve-nas                         命令行工具
+patch/pve-nas-patch                  幂等安装 / 重打补丁脚本
+systemd/pve-nas-reconcile.{service,timer}   自动重试
+frontend/pve-nas.js                  前端（M3）
+t/unit-test.pl                       离线单元测试（83 项，无需 PVE 主机）
+```
+
+## REST API
+
+统一前缀 `/api2/json/nas/{node}`，需要节点级 `Sys.Modify`（读取接受 `Sys.Audit`）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/mounts` | 列表 + 运行状态（是否挂载、来源、容量、重试次数、最后错误） |
+| POST | `/mounts` | 新建定义并立即应用（挂载失败会保存配置并返回 `warning`） |
+| PUT | `/mounts/{id}` | 修改（服务器/导出/共享/目录/参数/重试规则/凭据），自动卸载旧来源并挂载新来源 |
+| DELETE | `/mounts/{id}` | 删除（要求已卸载、无容器引用） |
+| POST | `/mounts/{id}/mount` | 立即挂载（同时清除手动卸载的暂停标记） |
+| POST | `/mounts/{id}/unmount` | 立即卸载（并暂停自动重试） |
+| POST | `/discover` | 列出 NFS 导出或 SMB 共享 |
+| POST | `/test` | 连通性 / 凭据测试，不落盘；带 `id` 时可复用已存密码 |
+| POST | `/reconcile` | 立即执行一轮重试 |
+
+新建 NFS 示例：
+
+```bash
+curl -sk -b "PVEAuthCookie=$TICKET" -H "CSRFPreventionToken: $CSRF" \
+  -X POST "https://127.0.0.1:8006/api2/json/nas/pve/mounts" \
+  -d id=nas -d type=nfs -d server=11.11.11.9 -d export=/export/nas-nfs -d target=/mnt/nas
+```
+
+字段：`id`（`[a-z][a-z0-9_-]{0,20}`）、`type`（`nfs`/`cifs`）、`server`、`export`（NFS）、`share`（SMB）、`target`、`options`、`enabled`、`netdev`、`nofail`、`automount`、`username`/`password`/`domain`、`retry_enabled`、`retry_interval`（5–3600 秒）、`retry_max`（0 = 无限）、`comment`。
+
+`options` 只接受 `key` 或 `key=value`（字母数字与 `_ . - : / @ + =`），`credentials`、`_netdev`、`nofail`、`x-systemd.*` 由插件管理，不允许手填。
+
+## CLI
+
+```
+pve-nas list [--json]
+pve-nas set <id> '<json>'      # 新建或修改
+pve-nas delete <id>
+pve-nas mount <id> | unmount <id>
+pve-nas apply                  # 按配置重写 fstab 与凭据文件
+pve-nas reconcile              # 跑一轮自动重试（timer 调用的就是它）
+pve-nas test nfs 11.11.11.9 export=/export/nas-nfs
+```
+
+## 挂载规则（重试）
+
+每条挂载有独立的重试策略：
+
+- 自动挂载失败后，`pve-nas-reconcile.timer` 每 15 秒唤醒一次 `pve-nas reconcile`
+- 每个条目按 `retry_interval` 起步，失败次数翻倍退避，上限 900 秒
+- `retry_max` 次后放弃（`gaveup`），修改配置或手动挂载会清零
+- 手动"卸载"会把该条目标记为 `paused`，不再自动重挂，点"挂载"或修改配置后恢复
+- 挂载成功（包括开机 fstab 自动挂上的）自动清空失败计数
+
+## 本地测试
+
+```bash
+perl t/unit-test.pl
+```
+
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护等 83 项断言。无需 PVE 主机。
+
+## 许可证
+
+AGPL-3.0-or-later，见 [LICENSE](LICENSE)。

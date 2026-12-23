@@ -1,0 +1,129 @@
+#!/usr/bin/perl
+
+# pve-nas - command line interface for the pve-nas-mount plugin
+#
+# This file is part of pve-nas-mount, licensed under AGPL-3.0-or-later.
+
+use strict;
+use warnings;
+
+use JSON ();
+use PVE::NasMount;
+
+my $cmd = shift(@ARGV) // 'help';
+my @args = @ARGV;
+
+sub print_json {
+    my ($data) = @_;
+    print JSON->new->canonical(1)->pretty(1)->encode($data);
+}
+
+sub usage {
+    print <<"USAGE";
+pve-nas - NFS/SMB mount manager for Proxmox VE
+
+Usage:
+  pve-nas list [--json]                    show all configured mounts and their state
+  pve-nas set <id> '<json>'                create or update a mount definition
+  pve-nas delete <id>                      remove a mount definition (must be unmounted)
+  pve-nas mount <id>                       mount now
+  pve-nas unmount <id>                     unmount now (pauses automatic retry)
+  pve-nas apply                            re-render fstab and credentials from the config
+  pve-nas reconcile                        run one automatic retry pass
+  pve-nas test <type> <server> [opts]      test connectivity, opts: export=... share=... username=... password=...
+
+Examples:
+  pve-nas set nas '{"type":"nfs","server":"11.11.11.9","export":"/export/nas-nfs","target":"/mnt/nas"}'
+  pve-nas set smb-doc '{"type":"cifs","server":"11.11.11.9","share":"doc","target":"/mnt/doc","username":"u","password":"p"}'
+USAGE
+}
+
+sub human_size {
+    my ($bytes) = @_;
+    return '-' if !defined($bytes);
+    my @units = ('B', 'K', 'M', 'G', 'T', 'P');
+    my $i = 0;
+    my $v = $bytes;
+    while ($v >= 1024 && $i < $#units) {
+        $v /= 1024;
+        $i++;
+    }
+    return sprintf('%.1f%s', $v, $units[$i]);
+}
+
+if ($cmd eq 'list') {
+    my $list = PVE::NasMount::list_mounts();
+    if (($args[0] // '') eq '--json') {
+        print_json($list);
+    } else {
+        printf("%-14s %-4s %-34s %-18s %-10s %s\n", 'ID', 'TYPE', 'SOURCE', 'TARGET', 'STATE', 'DETAIL');
+        for my $m (@$list) {
+            my $state;
+            if ($m->{mounted}) {
+                $state = $m->{source_matches} ? 'mounted' : 'mismatch';
+            } elsif ($m->{paused}) {
+                $state = 'paused';
+            } elsif ($m->{gaveup}) {
+                $state = 'gaveup';
+            } elsif (!$m->{enabled}) {
+                $state = 'disabled';
+            } else {
+                $state = 'unmounted';
+            }
+            my $detail = '';
+            if ($m->{mounted} && defined($m->{size})) {
+                $detail = human_size($m->{used}) . ' / ' . human_size($m->{size});
+            } elsif (!$m->{mounted} && defined($m->{last_error})) {
+                $detail = $m->{last_error};
+            }
+            printf("%-14s %-4s %-34s %-18s %-10s %s\n",
+                $m->{id}, $m->{type}, $m->{source_expected}, $m->{target}, $state, $detail);
+        }
+    }
+} elsif ($cmd eq 'set') {
+    my ($id, $json) = @args;
+    die "usage: pve-nas set <id> '<json>'\n" if !defined($id) || !defined($json);
+    my $params = eval { JSON->new->decode($json) };
+    die "invalid JSON: $@\n" if $@;
+    die "JSON must be an object\n" if ref($params) ne 'HASH';
+    print_json(PVE::NasMount::update_mount($id, $params));
+} elsif ($cmd eq 'delete') {
+    my ($id) = @args;
+    die "usage: pve-nas delete <id>\n" if !defined($id);
+    print_json(PVE::NasMount::delete_mount($id));
+} elsif ($cmd eq 'mount') {
+    my ($id) = @args;
+    die "usage: pve-nas mount <id>\n" if !defined($id);
+    print_json(PVE::NasMount::mount_mount($id));
+} elsif ($cmd eq 'unmount') {
+    my ($id) = @args;
+    die "usage: pve-nas unmount <id>\n" if !defined($id);
+    print_json(PVE::NasMount::unmount_mount($id));
+} elsif ($cmd eq 'apply') {
+    my $changed = PVE::NasMount::apply_all();
+    print_json({ changed => $changed ? 1 : 0 });
+} elsif ($cmd eq 'reconcile') {
+    my $log = PVE::NasMount::reconcile();
+    print "$_\n" for @$log;
+    exit(0);
+} elsif ($cmd eq 'test') {
+    my ($type, $server, @opts) = @args;
+    die "usage: pve-nas test <nfs|cifs> <server> [key=value ...]\n" if !defined($server);
+    my %p = (type => $type // 'nfs', server => $server);
+    for my $o (@opts) {
+        my ($k, $v) = split(/=/, $o, 2);
+        $p{$k} = $v if defined($k) && defined($v);
+    }
+    my $res = eval { PVE::NasMount::test_connection(\%p) };
+    if ($@) {
+        my $e = $@;
+        $e =~ s/\s+$//;
+        print_json({ ok => 0, message => $e });
+        exit(1);
+    }
+    print_json($res);
+    exit($res->{ok} ? 0 : 1);
+} else {
+    usage();
+    exit($cmd eq 'help' || $cmd eq '--help' ? 0 : 1);
+}
