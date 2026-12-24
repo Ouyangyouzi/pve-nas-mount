@@ -2,7 +2,7 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，208 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.1.1）。
+> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，208 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.1.2）。
 
 ## 安装
 
@@ -211,6 +211,10 @@ M1–M5 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
   - **关机前断联**：13:18:53 触发重启 → `/mnt/isos`、`/mnt/nfs-nvr` 卸载在 systemd 默认 `TimeoutSec=90s` 后超时 → CT 100 因 `/mnt/nvr`（CIFS）上有活动进程，等待内核 `CIFS: ... has not responded in 180 seconds. Reconnecting...` → 13:21:42 容器退出、`/mnt/nvr` 卸载 → 13:21:44 关机完成。**没有永久卡死，但关机被拖到约 2 分 50 秒**（其中 90 秒是挂载点卸载超时与 CIFS 180 秒内核超时并行等待）；13:22:20 网页恢复，三个挂载与 PVE 存储自动恢复 `active`
   - **开机时 NAS 离线**（挂载前用早期 systemd 服务装好 nft 规则后重启）：CIFS 两个挂载各约 10 秒失败（`mount error(115)`），NFS 的 `mount.nfs` 停在 `rpc_wait_bit_killable`，但 **`nofail` 生效**：13:24:14 pveproxy 启动、13:24:17 到达 `multi-user.target`、13:24:18 网页可用（发出重启后 43 秒）；`pve-nas list` 三条全部 `unmounted`，`pvesm status` 三个存储 `inactive`（`is_mountpoint` 保护，不会误写本地目录）；13:25:05 解除断网后，`pve-nas-reconcile` 在 13:25:09（约 4 秒）自动重挂全部 3 条，存储恢复 `active`
   - 结论：NAS 断联会让 **关机**因卸载超时/容器 CIFS 内核超时被拖慢几分钟（不会卡死到无法重启），**开机**不受阻（挂载在后台失败，GUI 正常起来）；网络恢复后插件自动挂回。若想关机更快，可先停掉正在读写 NAS 的容器/虚拟机再关机（默认 NFS/CIFS 已用 `soft`，不要手动设 `hard`）
+- **主 PVE 9.3.1 界面验证**（2026-12-24 13:50–13:55，`pve.fanfan528.top`）：
+  - 数据中心 → 存储 → 新增 → 单击「NAS 挂载：NFS（注册为 PVE 存储）」后，「下一步」可用且点击后向导关闭、打开「新增 NFS 挂载」；双击「NAS 挂载：SMB」同样打开「新增 SMB 挂载」
+  - 新「挂载策略」行显示「断线时：快速报错（推荐）」「协议：NFS 4.2（推荐）」（SMB 为 3.1.1）及中文说明；切换为「持续重试（可能卡住）」说明文字同步更新；勾选「高级：手动填写挂载参数」后自动预填 `vers=4.2,rw,hard,timeo=600,retrans=2`（SMB：`vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft`）且策略下拉禁用，取消后恢复预设；编辑已有挂载时预设参数自动映射，空 `options` 显示 `soft` 默认，未知参数保留为自定义模式
+  - 弹窗高度 694px（NFS）/ 781px（SMB），990px 视口内完整显示底部的扫描、测试、保存按钮
 - SMB：空密码 / 匿名挂载被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示；填入真实凭据后挂载成功
 - LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
 - `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
@@ -225,6 +229,8 @@ M1–M5 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
 6. **ExtJS 7 前端挂接**：`'use strict'` 与 `Ext.define({override})` 里的 `callParent` 在 PVE 9 的打包方式下会崩（`Cannot read properties of null (reading 'apply')`）；改为普通原型方法包装。节点标签页必须在 `PVE.panel.Config::insertNodes` 阶段注入（PVE 在该方法后 `delete me.items`，之后再 `me.add` 会报 `items` 未定义）。
 7. **数据中心存储「新增」菜单的版本差异**：PVE 8.x / 9.2 的 `PVE.dc.StorageView` 是静态 `Ext.menu.Menu`（`initComponent` 里按 `PVE.Utils.storageSchema` 生成 `addMenuItems`），而 PVE 9.3 开发版改成了 `AddWizard` + `addActions()` 动作列表。前端两套都挂了钩子：9.2 往工具栏 Add 菜单头部插入两条菜单项，9.3+ 往动作列表头部插入对应 action 并拦截 `choose`/`select` 打开插件对话框。
 8. **`options` 留空没有落到安全默认值**：之前新建 NFS 挂载时界面 `options` 留空会保存成空串，最终按内核默认 `hard,timeo=600,retrans=2` 挂载（不是界面提示里的 `soft,timeo=15,retrans=2`），NAS 断联时进程更容易长时间挂起。现在 NFS/CIFS 的空 `options` 一律回落到 `DEFAULT_NFS_OPTIONS` / `DEFAULT_CIFS_OPTIONS`（NFS 默认 `vers=4.2,rw,soft,timeo=15,retrans=2`，CIFS 默认含 `soft`），已补 2 条单元测试（共 208 项）；旧配置里 `options` 为空的条目重新保存一次即迁移到 `soft` 默认值。
+9. **PVE 9.3.1「添加存储」向导点「下一步」没反应**：`PVE.storage.AddWizard.goNext()` 只处理原生 `type:*` / `setup:*` 条目，插件的 `pvenas:nfs` / `pvenas:cifs` 走到 `mountFlow()` 直接返回 `false`，`goNext()` 静默退出；只有双击/回车走 `choose` 事件才触发旧钩子。现在 `AddWizard.goNext` 也拦截这两个 id，直接关闭向导并打开插件对话框；单点选中后「下一步」可正常打开，双击/回车路径保留，同时移除了无效的 `select` 监听。
+10. **挂载参数对普通用户不友好**：原对话框直接暴露 `vers=4.2,rw,soft,timeo=15,retrans=2` 之类的原始参数且需手填。现改为「挂载策略」：断线时选「快速报错（推荐）」或「持续重试（可能卡住）」，协议选 NFS 4.2/4.1/4.0/3/自动（SMB 3.1.1/3.0/2.1/自动），下方随时显示中文结果说明；默认无需接触原始参数。勾选「高级：手动填写挂载参数」才显示原始输入框并自动预填当前策略生成的参数；编辑已有挂载会识别预设并回显，未知参数保留在自定义模式。
 
 另外两个环境相关的注意点（非插件问题）：
 

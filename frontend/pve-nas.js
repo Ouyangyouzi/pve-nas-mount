@@ -137,6 +137,24 @@
             '已添加为 {0}（标签 {1}）。在 Linux 虚拟机内执行: mount -t virtiofs {1} /mnt/{2}',
         'Pending change: restart the VM to apply it. Restart now?':
             '更改处于待生效（pending）状态，需要重启虚拟机才能生效。现在重启虚拟机吗？',
+        'Mount strategy': '挂载策略',
+        'If NAS disconnects': '断线时',
+        'Protocol': '协议',
+        'Fail fast (recommended)': '快速报错（推荐）',
+        'Keep retrying (may hang)': '持续重试（可能卡住）',
+        'Recommended: reads/writes return an error quickly when the NAS is offline, so programs and shutdown are not stuck.':
+            '推荐：NAS 断线时读写会快速报错，不会把程序和关机拖住。',
+        'If the NAS is offline, reads/writes keep waiting and may block programs or shutdown; only use for databases or when required.':
+            'NAS 断线时读写会一直等待重试，可能卡住程序或关机；只有数据库等必须强一致的场景才建议使用。',
+        'Advanced: edit raw mount options manually': '高级：手动填写挂载参数',
+        'NFS v4.2 (recommended)': 'NFS 4.2（推荐）',
+        'NFS v4.1': 'NFS 4.1',
+        'NFS v4.0': 'NFS 4.0',
+        'NFS v3 (older NAS)': 'NFS 3（旧 NAS）',
+        'SMB 3.1.1 (recommended)': 'SMB 3.1.1（推荐）',
+        'SMB 3.0': 'SMB 3.0',
+        'SMB 2.1 (older NAS)': 'SMB 2.1（旧 NAS）',
+        'Auto (do not force a version)': '自动（不强制版本）',
     };
 
     const IS_ZH =
@@ -158,6 +176,75 @@
 
     const NATIVE_OPTIONS = 'vers=4.2,rw,soft,timeo=15,retrans=2';
     const CIFS_OPTIONS = 'vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft';
+
+    // Friendly mount presets.  The raw mount options string is still stored in
+    // the backend config, but the dialog presents two simple choices instead:
+    // what to do when the NAS is unreachable, and which protocol version to use.
+    function mountOptionDefaults(type) {
+        return type === 'cifs'
+            ? { strategy: 'soft', version: '3.1.1' }
+            : { strategy: 'soft', version: '4.2' };
+    }
+
+    function buildMountOptions(type, strategy, version) {
+        let parts = [];
+        if (version && version !== 'auto') {
+            parts.push('vers=' + version);
+        }
+        if (type === 'cifs') {
+            parts.push('iocharset=utf8', 'file_mode=0777', 'dir_mode=0777');
+            parts.push(strategy === 'hard' ? 'hard' : 'soft');
+        } else {
+            parts.push('rw');
+            if (strategy === 'hard') {
+                parts.push('hard', 'timeo=600', 'retrans=2');
+            } else {
+                parts.push('soft', 'timeo=15', 'retrans=2');
+            }
+        }
+        return parts.join(',');
+    }
+
+    function parseMountOptions(type, opts) {
+        let dflt = mountOptionDefaults(type);
+        if (!opts) {
+            return { strategy: dflt.strategy, version: dflt.version, custom: false };
+        }
+        let tokens = String(opts)
+            .split(',')
+            .map(function (s) {
+                return s.trim();
+            })
+            .filter(Boolean);
+        let strategy = tokens.indexOf('hard') >= 0 ? 'hard' : 'soft';
+        let version = 'auto';
+        for (let t of tokens) {
+            if (/^vers=/.test(t)) {
+                version = t.slice(5);
+            }
+        }
+        let supported =
+            type === 'cifs'
+                ? ['3.1.1', '3.0', '2.1', 'auto']
+                : ['4.2', '4.1', '4.0', '3', 'auto'];
+        if (supported.indexOf(version) < 0) {
+            return { strategy: dflt.strategy, version: dflt.version, custom: true, raw: String(opts) };
+        }
+        let norm = function (s) {
+            return String(s)
+                .split(',')
+                .map(function (x) {
+                    return x.trim();
+                })
+                .filter(Boolean)
+                .sort()
+                .join(',');
+        };
+        if (norm(buildMountOptions(type, strategy, version)) === norm(opts)) {
+            return { strategy: strategy, version: version, custom: false };
+        }
+        return { strategy: strategy, version: version, custom: true, raw: String(opts) };
+    }
 
     function fmtSize(bytes) {
         if (bytes === undefined || bytes === null) {
@@ -347,6 +434,141 @@
                 },
             ];
 
+            const optDefaults = mountOptionDefaults(me.mtype);
+            const initialOpts = parseMountOptions(
+                me.mtype,
+                me.rec ? me.rec.get('options') || '' : '',
+            );
+
+            const versionChoices = isCifs
+                ? [
+                      ['3.1.1', 'SMB 3.1.1 (recommended)'],
+                      ['3.0', 'SMB 3.0'],
+                      ['2.1', 'SMB 2.1 (older NAS)'],
+                      ['auto', 'Auto (do not force a version)'],
+                  ]
+                : [
+                      ['4.2', 'NFS v4.2 (recommended)'],
+                      ['4.1', 'NFS v4.1'],
+                      ['4.0', 'NFS v4.0'],
+                      ['3', 'NFS v3 (older NAS)'],
+                      ['auto', 'Auto (do not force a version)'],
+                  ];
+
+            let strategyCombo = Ext.create('Ext.form.field.ComboBox', {
+                fieldLabel: L('If NAS disconnects'),
+                labelWidth: 58,
+                labelAlign: 'right',
+                name: 'connect_strategy',
+                editable: false,
+                forceSelection: true,
+                allowBlank: false,
+                queryMode: 'local',
+                displayField: 'text',
+                valueField: 'value',
+                store: {
+                    fields: ['value', 'text'],
+                    data: [
+                        { value: 'soft', text: L('Fail fast (recommended)') },
+                        { value: 'hard', text: L('Keep retrying (may hang)') },
+                    ],
+                },
+                value: initialOpts.strategy || optDefaults.strategy,
+                flex: 1,
+            });
+
+            let versionCombo = Ext.create('Ext.form.field.ComboBox', {
+                fieldLabel: L('Protocol'),
+                labelWidth: 38,
+                labelAlign: 'right',
+                margin: '0 0 0 6',
+                width: 172,
+                name: 'protocol_version',
+                editable: false,
+                forceSelection: true,
+                allowBlank: false,
+                queryMode: 'local',
+                displayField: 'text',
+                valueField: 'value',
+                store: {
+                    fields: ['value', 'text'],
+                    data: versionChoices.map(function (c) {
+                        return { value: c[0], text: L(c[1]) };
+                    }),
+                },
+                value: initialOpts.version || optDefaults.version,
+            });
+
+            let strategyHint = Ext.create('Ext.form.field.Display', {
+                hideLabel: true,
+                width: '100%',
+                value: '',
+                style: 'color:#888; white-space:normal; line-height:16px;',
+            });
+
+            let customOptionsBox = Ext.create('Ext.form.field.Checkbox', {
+                hideLabel: true,
+                name: 'custom_options',
+                inputValue: 1,
+                uncheckedValue: 0,
+                boxLabel: L('Advanced: edit raw mount options manually'),
+                checked: !!initialOpts.custom,
+            });
+
+            let optionsField = Ext.create('Ext.form.field.Text', {
+                fieldLabel: L('Mount options'),
+                name: 'options',
+                allowBlank: true,
+                emptyText: isCifs ? CIFS_OPTIONS : NATIVE_OPTIONS,
+                value: initialOpts.custom ? initialOpts.raw || '' : '',
+                hidden: !initialOpts.custom,
+                disabled: !initialOpts.custom,
+            });
+
+            const isCustomOptions = function () {
+                return !!customOptionsBox.getValue();
+            };
+            const currentOptions = function () {
+                return buildMountOptions(
+                    me.mtype,
+                    strategyCombo.getValue() || optDefaults.strategy,
+                    versionCombo.getValue() || optDefaults.version,
+                );
+            };
+            const syncOptionFields = function (prefill) {
+                let custom = isCustomOptions();
+                let strategy = strategyCombo.getValue() === 'hard' ? 'hard' : 'soft';
+                strategyHint.setValue(
+                    strategy === 'hard'
+                        ? L('If the NAS is offline, reads/writes keep waiting and may block programs or shutdown; only use for databases or when required.')
+                        : L('Recommended: reads/writes return an error quickly when the NAS is offline, so programs and shutdown are not stuck.'),
+                );
+                strategyHint.setHidden(custom);
+                strategyCombo.setDisabled(custom);
+                versionCombo.setDisabled(custom);
+                if (custom) {
+                    if (prefill && !optionsField.getValue()) {
+                        optionsField.setValue(currentOptions());
+                    }
+                    optionsField.setHidden(false);
+                    optionsField.setDisabled(false);
+                } else {
+                    optionsField.setHidden(true);
+                    optionsField.setDisabled(true);
+                    if (prefill === 'clear') {
+                        optionsField.setValue('');
+                    }
+                }
+            };
+            strategyCombo.on('change', function () {
+                if (!isCustomOptions()) {
+                    syncOptionFields();
+                }
+            });
+            customOptionsBox.on('change', function () {
+                syncOptionFields(true);
+            });
+
             let form = Ext.create('Ext.form.Panel', {
                 border: 0,
                 bodyStyle: 'background: transparent',
@@ -383,12 +605,21 @@
                         emptyText: '/mnt/nas',
                     },
                     {
-                        xtype: 'textfield',
-                        fieldLabel: L('Mount options'),
-                        name: 'options',
-                        allowBlank: true,
-                        emptyText: isCifs ? CIFS_OPTIONS : NATIVE_OPTIONS,
+                        xtype: 'fieldcontainer',
+                        fieldLabel: L('Mount strategy'),
+                        layout: 'vbox',
+                        items: [
+                            {
+                                xtype: 'fieldcontainer',
+                                layout: 'hbox',
+                                width: '100%',
+                                items: [strategyCombo, versionCombo],
+                            },
+                            strategyHint,
+                            customOptionsBox,
+                        ],
                     },
+                    optionsField,
                     {
                         xtype: 'checkboxfield',
                         fieldLabel: L('Enabled'),
@@ -587,7 +818,7 @@
                                 type: me.mtype,
                                 server: v.server,
                                 target: v.target,
-                                options: v.options || '',
+                                options: isCustomOptions() ? v.options || '' : currentOptions(),
                                 enabled: v.enabled ? 1 : 0,
                                 netdev: v.netdev ? 1 : 0,
                                 nofail: v.nofail ? 1 : 0,
@@ -683,7 +914,6 @@
                     username: d.username || '',
                     domain: d.domain || '',
                     target: d.target || '',
-                    options: d.options || '',
                     enabled: d.enabled ? 1 : 0,
                     netdev: d.netdev ? 1 : 0,
                     nofail: d.nofail ? 1 : 0,
@@ -710,7 +940,13 @@
                 if (d.share) {
                     shareCombo.getStore().loadData([{ share: d.share }]);
                 }
+                let parsed = parseMountOptions(me.mtype, d.options || '');
+                strategyCombo.setValue(parsed.strategy || optDefaults.strategy);
+                versionCombo.setValue(parsed.version || optDefaults.version);
+                customOptionsBox.setValue(parsed.custom ? 1 : 0);
+                optionsField.setValue(parsed.custom ? parsed.raw || '' : '');
             }
+            syncOptionFields();
             syncStorageFields();
 
             me.form = form;
@@ -1856,6 +2092,47 @@
         // PVE 9.3+: AddWizard type list -> open our dialog instead of a storage form
         let wizProto =
             window.PVE && PVE.storage && PVE.storage.AddWizard && PVE.storage.AddWizard.prototype;
+        let openFromWizard = function (wizard, id) {
+            if (!wizard || !wizard.storageView) {
+                return false;
+            }
+            if (id !== 'pvenas:nfs' && id !== 'pvenas:cifs') {
+                return false;
+            }
+            if (wizard.__pvenasLaunched) {
+                return true;
+            }
+            wizard.__pvenasLaunched = true;
+            openNasMountFromStorage(
+                wizard.storageView,
+                id === 'pvenas:cifs' ? 'cifs' : 'nfs',
+            );
+            wizard.close();
+            return true;
+        };
+        if (wizProto && !wizProto.__pvenasGoNextPatched && Ext.isFunction(wizProto.goNext)) {
+            let origGoNext = wizProto.goNext;
+            wizProto.goNext = function () {
+                let me = this;
+                try {
+                    // PVE's goNext() only knows storage types with a registered
+                    // editor; route our synthetic ids from the Next button here.
+                    if (me.typeTab) {
+                        let tp = me.down('#wizcontent');
+                        if (tp && tp.getActiveTab() === me.typeTab) {
+                            let id = me.typeTab.selectedId();
+                            if (openFromWizard(me, id)) {
+                                return;
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.error('pve-nas: cannot open mount dialog from storage wizard', e);
+                }
+                return origGoNext.apply(me, arguments);
+            };
+            wizProto.__pvenasGoNextPatched = true;
+        }
         if (wizProto && !wizProto.__pvenasWizardPatched && Ext.isFunction(wizProto.initComponent)) {
             let origWizInit = wizProto.initComponent;
             wizProto.initComponent = function () {
@@ -1864,24 +2141,10 @@
                 try {
                     if (me.typeTab && !me.typeTab.__pvenasWizardHooked) {
                         me.typeTab.__pvenasWizardHooked = true;
-                        let open = function (id) {
-                            if (me.__pvenasLaunched) {
-                                return;
-                            }
-                            if (id !== 'pvenas:nfs' && id !== 'pvenas:cifs') {
-                                return;
-                            }
-                            me.__pvenasLaunched = true;
-                            openNasMountFromStorage(
-                                me.storageView,
-                                id === 'pvenas:cifs' ? 'cifs' : 'nfs',
-                            );
-                            me.close();
-                        };
+                        // double-click / Enter on a type entry
                         me.typeTab.on('choose', function (list, id) {
-                            open(id);
+                            openFromWizard(me, id);
                         });
-                        me.typeTab.on('select', { buffer: 250, fn: function (list, id) { open(id); } });
                     }
                 } catch (e) {
                     console.error('pve-nas: cannot hook storage wizard', e);
