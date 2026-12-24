@@ -12,6 +12,7 @@ package PVE::NasMount;
 
 use strict;
 use warnings;
+use utf8;
 
 use File::Path qw(make_path);
 use JSON ();
@@ -369,6 +370,10 @@ sub normalize_mount {
         my $sh =
             defined($cand->{storage_shared}) ? $cand->{storage_shared} : $old->{storage_shared};
         $n{storage_shared} = $sh ? 1 : 0;
+        my $sp =
+            defined($cand->{storage_path}) ? $cand->{storage_path} : $old->{storage_path};
+        $sp = PVE::NasMount::PVEStorage::check_storage_path($sp, $n{target});
+        $n{storage_path} = $sp if length($sp);
     }
 
     return \%n;
@@ -697,6 +702,137 @@ sub discover_nfs {
     return \@items;
 }
 
+sub nfs_option_version {
+    my ($options) = @_;
+
+    for my $p (split(/,/, $options // '')) {
+        $p =~ s/^\s+|\s+$//g;
+        return $1 if $p =~ /^vers=(\d+(?:\.\d+)?)$/;
+    }
+    return 'auto';
+}
+
+sub set_nfs_option_version {
+    my ($options, $vers) = @_;
+
+    my (@out, $done);
+    for my $p (split(/,/, $options // '')) {
+        $p =~ s/^\s+|\s+$//g;
+        next if !length($p);
+        if ($p =~ /^vers=/) {
+            push @out, "vers=$vers" if !$done++;
+            next;
+        }
+        push @out, $p;
+    }
+    unshift @out, "vers=$vers" if !$done;
+    return join(',', @out);
+}
+
+sub nfs_export_variants {
+    my ($export) = @_;
+
+    my @out = ($export);
+    my $alt;
+    if ($export =~ m{^/export/(.+)$}) {
+        # OMV / mergerfs NFSv4 pseudo root: /export/nvr -> /nvr
+        $alt = "/$1";
+    } elsif ($export !~ m{^/export(?:/|$)}) {
+        # NFSv3 export behind OMV's /export prefix: /nvr -> /export/nvr
+        $alt = "/export$export";
+    }
+    push @out, $alt if defined($alt) && $alt ne $export;
+    return @out;
+}
+
+sub nfs_probe_candidates {
+    my ($export, $options) = @_;
+
+    my $vers = nfs_option_version($options);
+    my @versions;
+    if ($vers eq 'auto') {
+        @versions = ('4.2', '3');
+    } elsif ($vers =~ /^4(?:\.|$)/) {
+        @versions = ($vers, '3');
+    } else {
+        @versions = ($vers);
+    }
+    my @exports = nfs_export_variants($export);
+    my @cands;
+    for my $v (@versions) {
+        for my $e (@exports) {
+            push @cands, [ $v, $e ];
+        }
+    }
+    return \@cands;
+}
+
+# Probe one (protocol version, export path) pair by mounting it read-only on
+# a temporary directory and unmounting it again.  Overridden in unit tests.
+sub probe_nfs_mount {
+    my ($server, $export, $vers) = @_;
+
+    my $dir = "/tmp/.pve-nas-probe-$$-" . int(rand(1000000));
+    if (!eval { make_path($dir, { mode => 0755 }); 1 } || !-d $dir) {
+        return { ok => 0, fatal => 1, error => "无法创建探测目录 $dir" };
+    }
+    my $opts =
+        $vers eq '3'
+        ? 'vers=3,ro,soft,timeo=15,retrans=2,nolock'
+        : "vers=$vers,ro,soft,timeo=15,retrans=2";
+    my ($rc, $out, $err) =
+        run_cmd(12, 'mount', '-t', 'nfs', '-o', $opts, "$server:$export", $dir);
+    if ($rc == 0) {
+        my ($urc) = run_cmd(10, 'umount', $dir);
+        run_cmd(5, 'umount', '-l', $dir) if $urc != 0;
+        rmdir $dir;
+        return { ok => 1 };
+    }
+    rmdir $dir;
+    my $msg = join(' ', grep { length } ($err, $out));
+    $msg =~ s/\s+/ /g;
+    $msg =~ s/^\s+|\s+$//g;
+    # A missing path for this version is expected while trying candidates;
+    # timeouts / unreachable servers / auth errors stop probing immediately.
+    my $missing =
+        ($msg =~ /No such file or directory|not exported|export.*not found|access denied by server|Permission denied|wrong fs type/i)
+        ? 1
+        : 0;
+    return { ok => 0, fatal => $missing ? 0 : 1, error => $msg || "exit $rc" };
+}
+
+# Try configured (version, export) first, then NFSv4/NFSv3 export-path
+# variants (normal NFS and OMV/mergerfs exports).  Returns the first working
+# combination or the last error.
+sub resolve_nfs_mount {
+    my ($server, $export, $options) = @_;
+
+    check_server($server);
+    $export  = check_export($export // '');
+    $options = check_options($options // '');
+    my $cands = nfs_probe_candidates($export, $options);
+    my $last_err = '';
+    for my $c (@$cands) {
+        my ($vers, $exp) = @$c;
+        my $r = probe_nfs_mount($server, $exp, $vers);
+        if ($r->{ok}) {
+            my $new_opts = set_nfs_option_version($options, $vers);
+            my $changed  = ($exp ne $export || $new_opts ne $options) ? 1 : 0;
+            return {
+                ok      => 1,
+                changed => $changed,
+                export  => $exp,
+                options => $new_opts,
+                vers    => $vers,
+                message => "已自动识别 NFS：导出 $exp（NFS $vers）",
+            };
+        }
+        $last_err = $r->{error} // '挂载失败';
+        last if $r->{fatal};
+    }
+    return { ok => 0, changed => 0, error => $last_err || '没有可用的 NFS 导出' };
+}
+
 sub smb_list {
     my ($server, $user, $pass, $domain) = @_;
 
@@ -743,19 +879,42 @@ sub test_connection {
     my $server = check_server($params->{server} // '');
 
     if ($type eq 'nfs') {
-        my $items = discover_nfs($server);
+        my ($items, $list_err);
+        if (!eval { $items = discover_nfs($server); 1 }) {
+            $list_err = $@ || "showmount -e $server 失败\n";
+            $items = [];
+        }
         my $export = $params->{export};
         if (defined($export) && length($export)) {
-            my $found = (grep { $_->{export} eq $export } @$items) ? 1 : 0;
+            $export = check_export($export);
+            my $options = $params->{options};
+            $options = $DEFAULT_NFS_OPTIONS if !defined($options) || !length($options);
+            $options = check_options($options);
+            my $det = resolve_nfs_mount($server, $export, $options);
+            if ($det->{ok}) {
+                my $msg =
+                    $det->{changed}
+                    ? "连接成功，$det->{message}"
+                    : "连接成功，NFS $det->{vers} 可挂载导出 $det->{export}";
+                my $res = { ok => 1, type => 'nfs', items => $items, message => $msg };
+                if ($det->{changed}) {
+                    $res->{detected} = {
+                        export  => $det->{export},
+                        options => $det->{options},
+                        vers    => $det->{vers},
+                        message => $det->{message},
+                    };
+                }
+                return $res;
+            }
             return {
-                ok      => $found,
+                ok      => 0,
                 type    => 'nfs',
                 items   => $items,
-                message => $found
-                    ? "连接成功，导出路径 $export 存在"
-                    : "连接成功，但服务器上没有导出 $export",
+                message => "连接成功，但无法挂载导出 $export: $det->{error}",
             };
         }
+        die $list_err if defined($list_err);
         return {
             ok      => (@$items ? 1 : 0),
             type    => 'nfs',
@@ -826,6 +985,44 @@ sub mount_mount {
     }
 
     my ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+    if ($rc != 0 && ($def->{type} // '') eq 'nfs') {
+        my $msg0 = join(' ', grep { length } ($err, $out));
+        if ($msg0 =~ /No such file or directory|not exported|export.*not found/i) {
+            # Existing entry created before auto-detection: resolve and persist
+            # the working (version, export) pair, then retry the mount.
+            my $det = eval { resolve_nfs_mount($def->{server}, $def->{export}, $def->{options}) };
+            if ($det && $det->{ok} && $det->{changed}) {
+                my $new_def = { %$def, export => $det->{export}, options => $det->{options} };
+                my $new_cfg = {
+                    version => $cfg->{version} // 1,
+                    mounts  => { %{ $cfg->{mounts} }, $id => $new_def },
+                };
+                my $saved = eval {
+                    apply_fstab($new_cfg);
+                    save_config($new_cfg);
+                    1;
+                };
+                if ($saved) {
+                    $cfg->{mounts}{$id} = $new_def;
+                    $def = $new_def;
+                    ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+                    if ($rc == 0) {
+                        clear_mount_state($id);
+                        return {
+                            id      => $id,
+                            mounted => 1,
+                            changed => 1,
+                            detected => {
+                                export  => $def->{export},
+                                options => $def->{options},
+                                message => $det->{message},
+                            },
+                        };
+                    }
+                }
+            }
+        }
+    }
     if ($rc != 0) {
         my $msg = $err || $out || "exit $rc";
         $msg =~ s/\s+/ /g;
@@ -940,7 +1137,7 @@ sub update_mount {
     } else {
         $cand{type} = 'nfs';
     }
-    for my $k (qw(type server export share target options comment storage_id storage_content)) {
+    for my $k (qw(type server export share target options comment storage_id storage_content storage_path)) {
         next if !exists($params->{$k});
         if (defined($params->{$k})) { $cand{$k} = $params->{$k}; } else { delete $cand{$k}; }
     }
@@ -973,6 +1170,20 @@ sub update_mount {
         delete $def->{share};
     } else {
         delete $def->{export};
+    }
+
+    # NFS auto-detection: support ordinary exports as well as OMV/mergerfs
+    # exports whose NFSv4 path differs from the NFSv3 /export/... path (or
+    # which only speak NFSv3).  A reachable server is probed with a temporary
+    # read-only mount; when nothing works the definition is saved unchanged.
+    my $auto_detect_msg;
+    if ($def->{type} eq 'nfs' && $def->{enabled}) {
+        my $det = eval { resolve_nfs_mount($def->{server}, $def->{export}, $def->{options}) };
+        if ($det && $det->{ok} && $det->{changed}) {
+            $def->{export}  = $det->{export};
+            $def->{options} = $det->{options};
+            $auto_detect_msg = $det->{message};
+        }
     }
 
     # changing the target while the old target is mounted: free it first
@@ -1065,6 +1276,16 @@ sub update_mount {
                 $result->{mounted} = 1;
             }
         }
+    }
+
+    if (defined $auto_detect_msg) {
+        $result->{detected} = {
+            export  => $def->{export},
+            options => $def->{options},
+            message => $auto_detect_msg,
+        };
+        $result->{warning} =
+            defined($result->{warning}) ? "$auto_detect_msg; $result->{warning}" : $auto_detect_msg;
     }
 
     return $result;
@@ -1166,6 +1387,30 @@ sub reconcile {
         next if $st->{next} && $now < $st->{next};
 
         my ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+        if ($rc != 0 && ($def->{type} // '') eq 'nfs') {
+            my $msg0 = join(' ', grep { length } ($err, $out));
+            if ($msg0 =~ /No such file or directory|not exported|export.*not found/i) {
+                my $det = eval { resolve_nfs_mount($def->{server}, $def->{export}, $def->{options}) };
+                if ($det && $det->{ok} && $det->{changed}) {
+                    my $new_def = { %$def, export => $det->{export}, options => $det->{options} };
+                    my $new_cfg = {
+                        version => $cfg->{version} // 1,
+                        mounts  => { %{ $cfg->{mounts} }, $id => $new_def },
+                    };
+                    if (eval { apply_fstab($new_cfg); save_config($new_cfg); 1 }) {
+                        $cfg->{mounts}{$id} = $new_def;
+                        $def = $new_def;
+                        ($rc, $out, $err) = run_cmd(90, 'mount', $target);
+                        if ($rc == 0) {
+                            delete $state->{$id};
+                            $state_changed = 1;
+                            push @log, "$id: $det->{message}; mounted $target";
+                            next;
+                        }
+                    }
+                }
+            }
+        }
         $state_changed = 1;
 
         if ($rc == 0) {

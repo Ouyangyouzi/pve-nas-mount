@@ -9,6 +9,7 @@ package PVE::API2::NasMount;
 
 use strict;
 use warnings;
+use utf8;
 
 use PVE::JSONSchema qw(get_standard_option);
 use PVE::RESTHandler;
@@ -57,6 +58,7 @@ my $mount_props = {
     pve_storage     => { type => 'boolean', optional => 1 },
     storage_id      => { type => 'string', optional => 1 },
     storage_content => { type => 'string', optional => 1 },
+    storage_path    => { type => 'string', optional => 1 },
     storage_shared  => { type => 'boolean', optional => 1 },
 };
 
@@ -68,7 +70,7 @@ my $create_props = {
 my @mount_param_keys = qw(
     type server export share target options comment enabled netdev nofail automount
     username password domain retry_enabled retry_interval retry_max
-    pve_storage storage_id storage_content storage_shared
+    pve_storage storage_id storage_content storage_path storage_shared
 );
 
 sub extract_mount_params {
@@ -267,6 +269,7 @@ __PACKAGE__->register_method({
             type     => { type => 'string', enum => ['nfs', 'cifs'], optional => 1 },
             server   => { type => 'string' },
             export   => { type => 'string', optional => 1 },
+            options  => { type => 'string', optional => 1 },
             share    => { type => 'string', optional => 1 },
             username => { type => 'string', optional => 1 },
             password => { type => 'string', optional => 1 },
@@ -281,6 +284,7 @@ __PACKAGE__->register_method({
             type     => $param->{type} // 'nfs',
             server   => $param->{server},
             export   => $param->{export},
+            options  => $param->{options},
             share    => $param->{share},
             username => $param->{username},
             password => $param->{password},

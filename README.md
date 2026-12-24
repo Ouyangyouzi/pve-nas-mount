@@ -2,7 +2,7 @@
 
 Proxmox VE 的 NFS / SMB 挂载图形化管理插件。把"改 `/etc/fstab` + `mount` + `pct set -mpN`"这套命令行操作搬进 PVE 网页界面，并且**升级 PVE 不会被覆盖**。
 
-> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，208 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.1.2）。
+> 状态：**M1–M4 全部完成**：后端 + CLI + API、LXC 挂载点、前端图形界面（含注册为 PVE 存储）、`.deb` 打包 + 一键安装脚本 + GitHub Actions 自动发布，均已在真实 PVE 9.2.2 上验证，253 项本地单元测试通过。当前版本见 [VERSION](VERSION)（v1.1.3）。
 
 ## 安装
 
@@ -101,7 +101,7 @@ frontend/pve-nas.js                  前端：节点「NAS 挂载」+ 容器挂�
 ci/check-anchors.sh                  锚点检查（CI 每周抓取 pve-manager 源码核对）
 .github/workflows/anchor-check.yml   CI：单元测试 + 锚点监控 + 构建 .deb
 .github/workflows/release.yml        tag v* 时构建 .deb 并创建 GitHub Release
-t/unit-test.pl                       离线单元测试（208 项，无需 PVE 主机）
+t/unit-test.pl                       离线单元测试（253 项，无需 PVE 主机）
 ```
 
 ## REST API
@@ -132,7 +132,7 @@ curl -sk -b "PVEAuthCookie=$TICKET" -H "CSRFPreventionToken: $CSRF" \
   -d id=nas -d type=nfs -d server=11.11.11.9 -d export=/export/nas-nfs -d target=/mnt/nas
 ```
 
-字段：`id`（`[a-z][a-z0-9_-]{0,20}`）、`type`（`nfs`/`cifs`）、`server`、`export`（NFS）、`share`（SMB）、`target`、`options`、`enabled`、`netdev`、`nofail`、`automount`、`username`/`password`/`domain`、`retry_enabled`、`retry_interval`（5–3600 秒）、`retry_max`（0 = 无限）、`comment`，以及 PVE 存储相关：`pve_storage`（0/1）、`storage_id`（默认同挂载 ID）、`storage_content`（逗号分隔，可选 `backup,iso,vztmpl,images,rootdir,snippets,import`，默认 `backup,iso,vztmpl,import`）、`storage_shared`（0/1）。
+字段：`id`（`[a-z][a-z0-9_-]{0,20}`）、`type`（`nfs`/`cifs`）、`server`、`export`（NFS）、`share`（SMB）、`target`、`options`、`enabled`、`netdev`、`nofail`、`automount`、`username`/`password`/`domain`、`retry_enabled`、`retry_interval`（5–3600 秒）、`retry_max`（0 = 无限）、`comment`，以及 PVE 存储相关：`pve_storage`（0/1）、`storage_id`（默认同挂载 ID）、`storage_content`（逗号分隔，可选 `backup,iso,vztmpl,images,rootdir,snippets,import`，默认 `backup,iso,vztmpl,import`）、`storage_path`（可选，默认空 = 跟随挂载目录；填写时必须是挂载目录下的子目录，例如 `/mnt/nas/pve`）、`storage_shared`（0/1）。
 
 `options` 只接受 `key` 或 `key=value`（字母数字与 `_ . - : / @ + =`），`credentials`、`_netdev`、`nofail`、`x-systemd.*` 由插件管理，不允许手填。
 
@@ -167,7 +167,7 @@ pve-nas lxc del 106 mp2
 perl t/unit-test.pl
 ```
 
-用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 208 项断言（含挂载注册为 PVE 存储的创建/更新/改名/冲突/禁用/删除测试，以及虚拟机 Virtiofs 的目录映射创建/复用/改名/pending 处理/冲突与上限测试）。无需 PVE 主机。
+用 `t/lib/PVE/Tools.pm` 把文件系统和外部命令换成内存假实现，覆盖校验、fstab 渲染/冲突检测、创建/改导出路径/卸载/删除、SMB 凭据、重试退避与放弃、容器引用保护，以及 LXC 挂载点的增删改、自动编号、重复绑定拒绝、`RequiresMountsFor` drop-in 生成与清理等 253 项断言（含挂载注册为 PVE 存储的创建/更新/改名/冲突/禁用/删除测试，以及虚拟机 Virtiofs 的目录映射创建/复用/改名/pending 处理/冲突与上限测试）。无需 PVE 主机。
 
 ## 许可证
 
@@ -228,11 +228,15 @@ M1–M5 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
 5. **`Proxmox.Utils.API2Request` 的 URL 规则**：它会给不以 `/api2` 开头的 URL 自动加 `/api2/extjs` 前缀，并要求返回 `{success, data}` 包装；直接传 `/api2/json/...` 会因缺少 `success` 字段被判为失败（界面显示“未知错误”）。前端 API 调用统一用 `/nas/{node}/...`，Ext 数据源（grid store）才用 `/api2/json/nas/{node}/...` 并设 `pageSize: 0`（PVE 接口 schema 拒绝 `page/start/limit` 参数）。
 6. **ExtJS 7 前端挂接**：`'use strict'` 与 `Ext.define({override})` 里的 `callParent` 在 PVE 9 的打包方式下会崩（`Cannot read properties of null (reading 'apply')`）；改为普通原型方法包装。节点标签页必须在 `PVE.panel.Config::insertNodes` 阶段注入（PVE 在该方法后 `delete me.items`，之后再 `me.add` 会报 `items` 未定义）。
 7. **数据中心存储「新增」菜单的版本差异**：PVE 8.x / 9.2 的 `PVE.dc.StorageView` 是静态 `Ext.menu.Menu`（`initComponent` 里按 `PVE.Utils.storageSchema` 生成 `addMenuItems`），而 PVE 9.3 开发版改成了 `AddWizard` + `addActions()` 动作列表。前端两套都挂了钩子：9.2 往工具栏 Add 菜单头部插入两条菜单项，9.3+ 往动作列表头部插入对应 action 并拦截 `choose`/`select` 打开插件对话框。
-8. **`options` 留空没有落到安全默认值**：之前新建 NFS 挂载时界面 `options` 留空会保存成空串，最终按内核默认 `hard,timeo=600,retrans=2` 挂载（不是界面提示里的 `soft,timeo=15,retrans=2`），NAS 断联时进程更容易长时间挂起。现在 NFS/CIFS 的空 `options` 一律回落到 `DEFAULT_NFS_OPTIONS` / `DEFAULT_CIFS_OPTIONS`（NFS 默认 `vers=4.2,rw,soft,timeo=15,retrans=2`，CIFS 默认含 `soft`），已补 2 条单元测试（共 208 项）；旧配置里 `options` 为空的条目重新保存一次即迁移到 `soft` 默认值。
+8. **`options` 留空没有落到安全默认值**：之前新建 NFS 挂载时界面 `options` 留空会保存成空串，最终按内核默认 `hard,timeo=600,retrans=2` 挂载（不是界面提示里的 `soft,timeo=15,retrans=2`），NAS 断联时进程更容易长时间挂起。现在 NFS/CIFS 的空 `options` 一律回落到 `DEFAULT_NFS_OPTIONS` / `DEFAULT_CIFS_OPTIONS`（NFS 默认 `vers=4.2,rw,soft,timeo=15,retrans=2`，CIFS 默认含 `soft`），已补 2 条单元测试（共 253 项）；旧配置里 `options` 为空的条目重新保存一次即迁移到 `soft` 默认值。
 9. **PVE 9.3.1「添加存储」向导点「下一步」没反应**：`PVE.storage.AddWizard.goNext()` 只处理原生 `type:*` / `setup:*` 条目，插件的 `pvenas:nfs` / `pvenas:cifs` 走到 `mountFlow()` 直接返回 `false`，`goNext()` 静默退出；只有双击/回车走 `choose` 事件才触发旧钩子。现在 `AddWizard.goNext` 也拦截这两个 id，直接关闭向导并打开插件对话框；单点选中后「下一步」可正常打开，双击/回车路径保留，同时移除了无效的 `select` 监听。
 10. **挂载参数对普通用户不友好**：原对话框直接暴露 `vers=4.2,rw,soft,timeo=15,retrans=2` 之类的原始参数且需手填。现改为「挂载策略」：断线时选「快速报错（推荐）」或「持续重试（可能卡住）」，协议选 NFS 4.2/4.1/4.0/3/自动（SMB 3.1.1/3.0/2.1/自动），下方随时显示中文结果说明；默认无需接触原始参数。勾选「高级：手动填写挂载参数」才显示原始输入框并自动预填当前策略生成的参数；编辑已有挂载会识别预设并回显，未知参数保留在自定义模式。
+11. **NFS 导出路径/版本自动识别（普通 NFS + OMV/mergerfs）**：`showmount -e` 列出的是 NFSv3 路径（如 `/export/nvr`），而 NFSv4 伪根路径通常是 `/nvr`，此前按默认 NFS 4.2 挂 `/export/nvr` 会被服务端回 `No such file or directory`。现在保存、测试连接、手动挂载和自动重试都会探测候选组合：先试配置的版本+路径，再试 NFSv4 去掉 `/export` 前缀的路径（以及 NFSv3 原路径 / 补 `/export` 前缀路径），用临时只读挂载验证后自动把可用的 `export` 与 `vers=` 写回配置和 fstab；例如 `/export/nvr` + NFS 4.2 自动改为 `/nvr` + NFS 4.2，若服务端只有 NFSv3 则自动落到 `vers=3`。探测只在导出不存在/权限类错误时继续，超时/不可达立即停止；服务端离线时保存保持原配置不变。测试连接现在会实际验证能否挂载，而不只是比对 `showmount` 列表。
+12. **测试连接状态栏中文乱码**：后端 Perl 模块的中文字面量缺少 `use utf8`，被 PVE 的 JSON 编码按 Latin-1 字节二次编码成 `æµ‹è¯•...`。已给所有含中文的 Perl 模块和测试文件加上 `use utf8`，`pve-nas` CLI 输出加 UTF-8 层；测试连接与挂载警告中的中文现在正常显示。
+13. **存储内容名称/顺序与 PVE 官方对齐**：原为「备份 / ISO / 容器模板 / 磁盘映像 / 容器根目录 / 片段 / 导入」，现改为与 PVE 9.3 官方目录存储一致的「磁盘映像 / ISO 镜像 / 容器模板 / 备份 / 容器 / 配置片段 / 导入」。
+14. **PVE 存储支持指定子目录**：在「PVE 存储」区「存储内容」上方新增「存储目录」：默认勾选「跟随挂载目录（默认）」（使用挂载目录本身），取消勾选后可填挂载目录下的子目录（例如 `/mnt/nas/pve` 给备份/镜像用）。后端新增 `storage_path` 字段，必须是挂载目录本身或其子目录；存储仍以挂载目录作为 `is_mountpoint` 门禁（PVE 的 dir 插件支持路径字符串），NAS 未挂载时该存储保持 `inactive`，不会误写本地磁盘。`list`/API/CLI 均返回 `storage_path`，旧配置不受影响。
 
 另外两个环境相关的注意点（非插件问题）：
 
-- NAS 的 `showmount -e` 列出的 `/export`、`/export/nas-nfs`、`/export/nvr` 只在 **NFSv3** 可挂；**NFSv4.2** 能挂的是 `/nas-nfs`、`/nvr`（即旧 fstab 里用的名字）。显式 `vers=4.2` 挂 `/export/nas-nfs` 会被服务端回 `No such file or directory`。界面上的"探测"列表只是服务器声明，保存前建议点"测试"。
+- NAS 的 `showmount -e` 列出的 `/export`、`/export/nas-nfs`、`/export/nvr` 只在 **NFSv3** 可挂；**NFSv4.2** 能挂的是 `/nas-nfs`、`/nvr`（即旧 fstab 里用的名字）。插件现在会自动探测并写回可用的版本和路径（见第 11 条），界面上的"探测"列表只是服务器声明，保存前建议点"测试"。
 - 修改后端 Perl 模块后需 `systemctl restart pvedaemon pveproxy` 才生效（新建的 pveproxy worker 会重新加载模块）。

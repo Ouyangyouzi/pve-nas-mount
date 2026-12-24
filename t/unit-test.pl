@@ -10,6 +10,7 @@
 
 use strict;
 use warnings;
+use utf8;
 
 use FindBin qw($Bin);
 use lib "$Bin/lib", "$Bin/../backend";
@@ -30,6 +31,8 @@ my $STATE = '/run/pve-nas/state.json';
 
 my %MOUNTS;     # target => source (fake /proc/mounts)
 my $MOUNT_FAIL; # target => error string, makes `mount` fail
+my %NFS_PROBE;  # "vers export" => probe result; default { ok => 1 }
+my @NFS_PROBE_CALLS;
 
 # ---- fake environment -----------------------------------------------------
 
@@ -62,7 +65,13 @@ $PVE::Tools::RUN_HOOK = sub {
     if ($prog eq 'mount') {
         my $target = $args[-1];
         if ($MOUNT_FAIL && $MOUNT_FAIL->{$target}) {
-            return $err->($MOUNT_FAIL->{$target});
+            my $f = $MOUNT_FAIL->{$target};
+            if (ref($f) eq 'CODE') {
+                my $msg = $f->();
+                return $err->($msg) if defined $msg;
+            } else {
+                return $err->($f);
+            }
         }
         my ($src) = grep { / \Q$target\E / } ();
         # look up configured source from the config under test
@@ -107,6 +116,12 @@ $PVE::Tools::RUN_HOOK = sub {
             $res{$t} = { source => $MOUNTS{$t}, fstype => 'nfs4', options => 'rw,relatime' };
         }
         return \%res;
+    };
+    *PVE::NasMount::probe_nfs_mount = sub {
+        my ($server, $export, $vers) = @_;
+        my $k = "$vers $export";
+        push @NFS_PROBE_CALLS, $k;
+        return exists $NFS_PROBE{$k} ? { %{ $NFS_PROBE{$k} } } : { ok => 1 };
     };
 }
 
@@ -554,7 +569,7 @@ my %PVE_STORAGES;
             path => $scfg->{path},
             content => \%content,
             shared => $scfg->{shared} ? 1 : 0,
-            'is_mountpoint' => '1',
+            'is_mountpoint' => $scfg->{'is_mountpoint'},
         };
     };
 }
@@ -690,6 +705,216 @@ ok(
     'storage: invalid content type rejected',
 );
 ok(!exists $PVE_STORAGES{'bad-store'}, 'storage: rejected definition not registered');
+
+# custom storage directory (for example /mnt/nas/pve) below the mount target
+my $psr = PVE::NasMount::update_mount(
+    'path-store',
+    {
+        type            => 'nfs',
+        server          => '10.10.10.8',
+        export          => '/data',
+        target          => '/mnt/path-store',
+        pve_storage     => 1,
+        storage_content => 'backup',
+        storage_path    => '/mnt/path-store/pve/',
+    },
+);
+is($PVE_STORAGES{'path-store'}{path}, '/mnt/path-store/pve', 'storage path: custom path normalized');
+is(
+    $PVE_STORAGES{'path-store'}{'is_mountpoint'},
+    '/mnt/path-store',
+    'storage path: gated on mount target when storage uses a subdirectory',
+);
+my ($pitem) = grep { $_->{id} eq 'path-store' } @{ PVE::NasMount::list_mounts() };
+is($pitem->{storage_path}, '/mnt/path-store/pve', 'storage path: list exposes custom storage_path');
+
+# a path equal to the mount target is treated as "follow the mount directory"
+PVE::NasMount::update_mount('path-store', { storage_path => '/mnt/path-store' });
+is($PVE_STORAGES{'path-store'}{path}, '/mnt/path-store', 'storage path: equal to target follows target');
+is($PVE_STORAGES{'path-store'}{'is_mountpoint'}, 1, 'storage path: follow target keeps boolean is_mountpoint');
+($pitem) = grep { $_->{id} eq 'path-store' } @{ PVE::NasMount::list_mounts() };
+ok(!defined($pitem->{storage_path}) || !length($pitem->{storage_path}), 'storage path: follow target stores no override');
+
+# paths outside the mount target are rejected
+ok(!eval { PVE::NasMount::update_mount('path-store', { storage_path => '/mnt/other/pve' }); },
+    'storage path: outside mount target rejected');
+like($@, qr/必须位于挂载目录/, 'storage path: outside error explains the requirement');
+ok(!eval { PVE::NasMount::update_mount('path-store', { storage_path => '/mnt/path-store/../etc' }); },
+    'storage path: .. rejected');
+ok(!eval { PVE::NasMount::update_mount('path-store', { storage_path => 'relative/dir' }); },
+    'storage path: relative path rejected');
+
+# clearing the override returns to following the mount target
+PVE::NasMount::update_mount('path-store', { storage_path => '/mnt/path-store/backup' });
+is($PVE_STORAGES{'path-store'}{path}, '/mnt/path-store/backup', 'storage path: override updated');
+PVE::NasMount::update_mount('path-store', { storage_path => '' });
+is($PVE_STORAGES{'path-store'}{path}, '/mnt/path-store', 'storage path: cleared override follows target');
+is($PVE_STORAGES{'path-store'}{'is_mountpoint'}, 1, 'storage path: cleared override restores is_mountpoint=1');
+
+# moving the mount target requires moving a custom storage directory too
+PVE::NasMount::update_mount('path-store', { storage_path => '/mnt/path-store/pve' });
+ok(!eval { PVE::NasMount::update_mount('path-store', { target => '/mnt/path-store2' }); },
+    'storage path: target change leaving custom path behind rejected');
+like($@, qr/必须位于挂载目录/, 'storage path: target change error mentions mount directory');
+PVE::NasMount::update_mount('path-store', { pve_storage => 0 });
+ok(!exists $PVE_STORAGES{'path-store'}, 'storage path: disabling storage removes entry');
+PVE::NasMount::unmount_mount('path-store');
+PVE::NasMount::delete_mount('path-store');
+
+# ---- NFS auto-detection: normal NFS and OMV/mergerfs exports --------------
+
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = (
+    '4.2 /export/nvr' => { ok => 0, fatal => 0, error => 'mount.nfs: No such file or directory' },
+    '4.2 /nvr'        => { ok => 1 },
+);
+my $adr = PVE::NasMount::update_mount(
+    'nvr-auto',
+    {
+        type    => 'nfs',
+        server  => '11.11.11.9',
+        export  => '/export/nvr',
+        target  => '/mnt/nvr-auto',
+        options => 'vers=4.2,rw,soft,timeo=15,retrans=2',
+    },
+);
+ok($adr->{mounted}, 'nfs auto: mounted after detecting v4 export path');
+like($adr->{warning}, qr/已自动识别 NFS.*\/nvr.*NFS 4\.2/, 'nfs auto: warning explains detection');
+is_deeply(\@NFS_PROBE_CALLS, [ '4.2 /export/nvr', '4.2 /nvr' ],
+    'nfs auto: configured pair probed before v4 path variant');
+my ($aitem) = grep { $_->{id} eq 'nvr-auto' } @{ PVE::NasMount::list_mounts() };
+is($aitem->{export}, '/nvr', 'nfs auto: export updated to working path');
+is($aitem->{options}, 'vers=4.2,rw,soft,timeo=15,retrans=2', 'nfs auto: NFS version kept');
+is($MOUNTS{'/mnt/nvr-auto'}, '11.11.11.9:/nvr', 'nfs auto: mounted with detected source');
+like($PVE::Tools::FILES{$FSTAB}, qr{^11\.11\.11\.9:/nvr\s+/mnt/nvr-auto\s+nfs\s+vers=4\.2}m,
+    'nfs auto: fstab updated with detected source');
+
+# ordinary NFS export works as entered -> no change and no warning
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = ();
+my $ord = PVE::NasMount::update_mount(
+    'nfs-ord',
+    {
+        type    => 'nfs',
+        server  => '11.11.11.9',
+        export  => '/data',
+        target  => '/mnt/nfs-ord',
+        options => 'vers=4.2,rw,soft,timeo=15,retrans=2',
+    },
+);
+ok(!defined $ord->{warning}, 'nfs auto: ordinary export saves without warning');
+is_deeply(\@NFS_PROBE_CALLS, ['4.2 /data'], 'nfs auto: ordinary export probes configured pair only');
+
+# auto protocol (no vers=) falls back to NFSv3 when only v3 works
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = (
+    '4.2 /export/v3only' => { ok => 0, fatal => 0, error => 'No such file or directory' },
+    '4.2 /v3only'        => { ok => 0, fatal => 0, error => 'No such file or directory' },
+    '3 /export/v3only'   => { ok => 1 },
+);
+my $v3 = PVE::NasMount::update_mount(
+    'nfs-v3',
+    {
+        type    => 'nfs',
+        server  => '11.11.11.9',
+        export  => '/export/v3only',
+        target  => '/mnt/nfs-v3',
+        options => 'rw,soft,timeo=15,retrans=2',
+    },
+);
+like($v3->{warning}, qr/已自动识别 NFS.*\/export\/v3only.*NFS 3/, 'nfs auto: v3 fallback detected');
+($aitem) = grep { $_->{id} eq 'nfs-v3' } @{ PVE::NasMount::list_mounts() };
+is($aitem->{export}, '/export/v3only', 'nfs auto: v3 keeps original export path');
+is($aitem->{options}, 'vers=3,rw,soft,timeo=15,retrans=2', 'nfs auto: options updated to vers=3');
+is_deeply(
+    \@NFS_PROBE_CALLS,
+    [ '4.2 /export/v3only', '4.2 /v3only', '3 /export/v3only' ],
+    'nfs auto: probes v4 paths then v3',
+);
+
+# unreachable server: fatal probe stops after the first candidate
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = ('4.2 /export/down' => { ok => 0, fatal => 1, error => 'Connection timed out' });
+my $down = PVE::NasMount::resolve_nfs_mount('11.11.11.9', '/export/down', 'vers=4.2,rw,soft');
+ok(!$down->{ok}, 'nfs auto: unreachable server reports failure');
+like($down->{error}, qr/Connection timed out/, 'nfs auto: probe error preserved');
+is_deeply(\@NFS_PROBE_CALLS, ['4.2 /export/down'], 'nfs auto: fatal probe stops probing early');
+
+# all candidates missing
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = map { $_ => { ok => 0, fatal => 0, error => 'No such file or directory' } }
+    ('4.2 /export/none', '4.2 /none', '3 /export/none', '3 /none');
+my $none = PVE::NasMount::resolve_nfs_mount('11.11.11.9', '/export/none', 'vers=4.2,rw,soft');
+ok(!$none->{ok}, 'nfs auto: all candidates failing reports failure');
+like($none->{error}, qr/No such file or directory/, 'nfs auto: last error preserved');
+
+# test connection reports detection without saving
+@NFS_PROBE_CALLS = ();
+%NFS_PROBE = (
+    '4.2 /export/nvr' => { ok => 0, fatal => 0, error => 'No such file or directory' },
+    '4.2 /nvr'        => { ok => 1 },
+);
+my $tc = PVE::NasMount::test_connection(
+    {
+        type    => 'nfs',
+        server  => '11.11.11.9',
+        export  => '/export/nvr',
+        options => 'vers=4.2,rw,soft,timeo=15,retrans=2',
+    },
+);
+is($tc->{ok}, 1, 'test: auto-detected NFS export ok');
+like($tc->{message}, qr/已自动识别 NFS.*\/nvr/, 'test: message mentions auto-detected path');
+is($tc->{detected}{export}, '/nvr', 'test: detected export returned');
+is($tc->{detected}{options}, 'vers=4.2,rw,soft,timeo=15,retrans=2', 'test: detected options returned');
+
+%NFS_PROBE = map { $_ => { ok => 0, fatal => 0, error => 'No such file or directory' } }
+    ('4.2 /export/x', '4.2 /x', '3 /export/x', '3 /x');
+$tc = PVE::NasMount::test_connection(
+    { type => 'nfs', server => '11.11.11.9', export => '/export/x', options => 'vers=4.2,rw,soft' },
+);
+is($tc->{ok}, 0, 'test: unmountable NFS export reported as not ok');
+like($tc->{message}, qr/无法挂载/, 'test: unmountable export message');
+
+# mount fallback also heals an already saved broken NFS entry
+%NFS_PROBE = (
+    '4.2 /export/heal' => { ok => 0, fatal => 0, error => 'No such file or directory' },
+    '4.2 /heal'        => { ok => 1 },
+);
+my $heal_cfg = {
+    version => 1,
+    mounts  => {
+        heal => {
+            type => 'nfs', server => '11.11.11.9', export => '/export/heal',
+            target => '/mnt/heal', options => 'vers=4.2,rw,soft,timeo=15,retrans=2',
+            enabled => 1, netdev => 1, nofail => 1, automount => 0,
+            retry => { enabled => 1, interval => 30, max => 0 },
+        },
+    },
+};
+my $heal_failed = 0;
+$MOUNT_FAIL = {
+    '/mnt/heal' => sub {
+        return undef if $heal_failed++;
+        return 'mount.nfs: mounting 11.11.11.9:/export/heal failed, reason given by server: No such file or directory';
+    },
+};
+my $heal_res = eval { PVE::NasMount::mount_mount('heal', $heal_cfg) };
+is($@, '', 'mount fallback: no error');
+ok($heal_res && $heal_res->{mounted}, 'mount fallback: mounted after detection');
+is($heal_res->{detected}{export}, '/heal', 'mount fallback: detected export reported');
+$MOUNT_FAIL = undef;
+my ($hitem) = grep { $_->{id} eq 'heal' } @{ PVE::NasMount::list_mounts() };
+is($hitem->{export}, '/heal', 'mount fallback: config persisted with detected export');
+like($PVE::Tools::FILES{$FSTAB}, qr{^11\.11\.11\.9:/heal\s+/mnt/heal\s+nfs\s+vers=4\.2}m,
+    'mount fallback: fstab persisted with detected source');
+
+# cleanup auto-detection fixtures
+%NFS_PROBE = ();
+@NFS_PROBE_CALLS = ();
+for my $id (qw(nvr-auto nfs-ord nfs-v3 heal)) {
+    eval { PVE::NasMount::unmount_mount($id) };
+    eval { PVE::NasMount::delete_mount($id) };
+}
 
 
 # ===========================================================================

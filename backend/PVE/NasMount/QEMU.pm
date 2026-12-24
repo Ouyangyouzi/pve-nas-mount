@@ -12,6 +12,7 @@ package PVE::NasMount::QEMU;
 
 use strict;
 use warnings;
+use utf8;
 
 use PVE::NasMount;
 

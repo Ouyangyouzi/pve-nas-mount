@@ -10,6 +10,7 @@ package PVE::NasMount::LXC;
 
 use strict;
 use warnings;
+use utf8;
 
 use File::Basename qw(dirname);
 use File::Path qw(make_path);

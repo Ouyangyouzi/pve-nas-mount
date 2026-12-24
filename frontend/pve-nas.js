@@ -107,11 +107,11 @@
         'available on all nodes': '所有节点可用（共享存储）',
         'Content': '存储内容',
         'Backups': '备份',
-        'ISOs': 'ISO',
+        'ISOs': 'ISO 镜像',
         'Templates': '容器模板',
         'Disk images': '磁盘映像',
-        'Container rootdir': '容器根目录',
-        'Snippets': '片段',
+        'Container rootdir': '容器',
+        'Snippets': '配置片段',
         'Import': '导入',
         'NAS mount: NFS (pve-nas-mount)': 'NAS 挂载：NFS（注册为 PVE 存储）',
         'NAS mount: SMB (pve-nas-mount)': 'NAS 挂载：SMB（注册为 PVE 存储）',
@@ -155,6 +155,12 @@
         'SMB 3.0': 'SMB 3.0',
         'SMB 2.1 (older NAS)': 'SMB 2.1（旧 NAS）',
         'Auto (do not force a version)': '自动（不强制版本）',
+        'Storage directory': '存储目录',
+        'Follow mount directory (default)': '跟随挂载目录（默认）',
+        'Please enter a storage directory or check "Follow mount directory"':
+            '请填写存储目录，或勾选「跟随挂载目录」',
+        'Storage directory must be inside mount directory {0}': '存储目录必须位于挂载目录 {0} 内',
+        'Auto-detect NFS version and export path': '自动识别 NFS 版本与导出路径',
     };
 
     const IS_ZH =
@@ -371,10 +377,10 @@
             });
 
             const CONTENT_TYPES = [
-                ['backup', 'Backups'],
+                ['images', 'Disk images'],
                 ['iso', 'ISOs'],
                 ['vztmpl', 'Templates'],
-                ['images', 'Disk images'],
+                ['backup', 'Backups'],
                 ['rootdir', 'Container rootdir'],
                 ['snippets', 'Snippets'],
                 ['import', 'Import'],
@@ -418,6 +424,31 @@
                     inputValue: 1,
                     uncheckedValue: 0,
                     boxLabel: L('available on all nodes'),
+                },
+                {
+                    xtype: 'fieldcontainer',
+                    fieldLabel: L('Storage directory'),
+                    layout: 'hbox',
+                    items: [
+                        {
+                            xtype: 'checkboxfield',
+                            name: 'storage_path_follow',
+                            inputValue: 1,
+                            uncheckedValue: 0,
+                            checked: true,
+                            width: 158,
+                            boxLabel: L('Follow mount directory (default)'),
+                        },
+                        {
+                            xtype: 'textfield',
+                            name: 'storage_path',
+                            flex: 1,
+                            margin: '0 0 0 4',
+                            allowBlank: true,
+                            emptyText: '/mnt/nas/pve',
+                            disabled: true,
+                        },
+                    ],
                 },
                 {
                     xtype: 'fieldcontainer',
@@ -690,20 +721,41 @@
             });
 
             const syncStorageFields = function () {
-                let on = !!form.getForm().findField('pve_storage').getValue();
-                form.getForm()
-                    .getFields()
-                    .each(function (f) {
-                        if (f.name && /^(storage_|content_)/.test(f.name)) {
-                            if (on) {
-                                f.enable();
-                            } else {
-                                f.disable();
-                            }
+                let fform = form.getForm();
+                let on = !!fform.findField('pve_storage').getValue();
+                fform.getFields().each(function (f) {
+                    if (f.name && /^(storage_|content_)/.test(f.name)) {
+                        if (on) {
+                            f.enable();
+                        } else {
+                            f.disable();
                         }
-                    });
+                    }
+                });
+                let pathField = fform.findField('storage_path');
+                if (!on) {
+                    pathField.disable();
+                    return;
+                }
+                let follow = !!fform.findField('storage_path_follow').getValue();
+                let target = fform.findField('target').getValue() || '';
+                if (follow) {
+                    pathField.setValue(target);
+                    pathField.disable();
+                } else {
+                    if (!pathField.getValue()) {
+                        pathField.setValue(target);
+                    }
+                    pathField.enable();
+                }
             };
             form.getForm().findField('pve_storage').on('change', syncStorageFields);
+            form.getForm().findField('storage_path_follow').on('change', syncStorageFields);
+            form.getForm().findField('target').on('change', function () {
+                if (form.getForm().findField('storage_path_follow').getValue()) {
+                    syncStorageFields();
+                }
+            });
             syncStorageFields();
 
             let statusBox = Ext.create('Ext.form.field.Display', {
@@ -779,6 +831,9 @@
                         password: v.password,
                         domain: v.domain,
                     };
+                    if (!isCifs) {
+                        params.options = isCustomOptions() ? v.options || '' : currentOptions();
+                    }
                     if (!me.isNew) {
                         params.id = me.rec.get('id');
                     }
@@ -791,7 +846,26 @@
                             showResult({ htmlStatus: response.htmlStatus }, true);
                         },
                         success: function (response) {
-                            showResult(response.result.data);
+                            let data = response.result.data || {};
+                            if (!isCifs && data.detected) {
+                                let det = data.detected;
+                                if (det.export) {
+                                    exportCombo.setValue(det.export);
+                                    exportCombo.getStore().loadData([{ export: det.export }]);
+                                }
+                                let parsed = parseMountOptions(me.mtype, det.options || '');
+                                if (parsed.custom) {
+                                    customOptionsBox.setValue(1);
+                                    optionsField.setValue(det.options || '');
+                                } else {
+                                    customOptionsBox.setValue(0);
+                                    strategyCombo.setValue(parsed.strategy || optDefaults.strategy);
+                                    versionCombo.setValue(parsed.version || optDefaults.version);
+                                    optionsField.setValue('');
+                                }
+                                syncOptionFields();
+                            }
+                            showResult(data);
                         },
                     });
                 },
@@ -843,6 +917,38 @@
                                 params.storage_shared = fform.findField('storage_shared').getValue()
                                     ? 1
                                     : 0;
+                                let follow = !!fform.findField('storage_path_follow').getValue();
+                                let spath = String(fform.findField('storage_path').getValue() || '')
+                                    .trim()
+                                    .replace(/\/+$/, '');
+                                if (follow) {
+                                    params.storage_path = '';
+                                } else {
+                                    if (!spath) {
+                                        Ext.Msg.alert(
+                                            L('Error'),
+                                            L('Please enter a storage directory or check "Follow mount directory"'),
+                                        );
+                                        return;
+                                    }
+                                    let target = String(v.target || '')
+                                        .trim()
+                                        .replace(/\/+$/, '');
+                                    if (
+                                        spath !== target &&
+                                        spath.indexOf(target + '/') !== 0
+                                    ) {
+                                        Ext.Msg.alert(
+                                            L('Error'),
+                                            Ext.String.format(
+                                                L('Storage directory must be inside mount directory {0}'),
+                                                target,
+                                            ),
+                                        );
+                                        return;
+                                    }
+                                    params.storage_path = spath;
+                                }
                             }
                             if (isCifs) {
                                 params.share = v.share;
@@ -876,6 +982,14 @@
                                     let data = response.result.data || {};
                                     if (data.warning) {
                                         Ext.Msg.alert(L('Warning'), data.warning);
+                                    }
+                                    if (data.detected) {
+                                        if (data.detected.export) {
+                                            params.export = data.detected.export;
+                                        }
+                                        if (data.detected.options) {
+                                            params.options = data.detected.options;
+                                        }
                                     }
                                     if (Ext.isFunction(me.onSaved)) {
                                         me.onSaved(params);
@@ -940,6 +1054,9 @@
                 if (d.share) {
                     shareCombo.getStore().loadData([{ share: d.share }]);
                 }
+                let customPath = d.storage_path || '';
+                form.getForm().findField('storage_path_follow').setValue(customPath ? 0 : 1);
+                form.getForm().findField('storage_path').setValue(customPath || d.target || '');
                 let parsed = parseMountOptions(me.mtype, d.options || '');
                 strategyCombo.setValue(parsed.strategy || optDefaults.strategy);
                 versionCombo.setValue(parsed.version || optDefaults.version);
@@ -1005,6 +1122,7 @@
                     'pve_storage',
                     'storage_id',
                     'storage_content',
+                    'storage_path',
                     'storage_shared',
                 ],
                 proxy: {

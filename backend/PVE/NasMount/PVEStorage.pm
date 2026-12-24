@@ -11,6 +11,7 @@ package PVE::NasMount::PVEStorage;
 
 use strict;
 use warnings;
+use utf8;
 
 my $DEFAULT_CONTENT = 'backup,iso,vztmpl,import';
 my @CONTENT_TYPES = qw(backup iso vztmpl images rootdir snippets import);
@@ -55,6 +56,33 @@ sub storage_id_for {
     my $sid =
         (defined($def->{storage_id}) && length($def->{storage_id})) ? $def->{storage_id} : $id;
     return check_storage_id($sid);
+}
+
+# optional storage directory (default: empty = follow the mount target).
+# PVE dir storage may use a subdirectory below the mount point (for example
+# /mnt/nas/pve for backups); it must stay below the managed mount target.
+sub check_storage_path {
+    my ($path, $target) = @_;
+
+    $path //= '';
+    $path =~ s/^\s+|\s+$//g;
+    return '' if !length($path);
+
+    die "存储目录不能包含换行符或 NUL\n" if $path =~ /[\r\n\0]/;
+    die "存储目录必须是绝对路径: '$path'\n" if $path !~ m{^/};
+    die "存储目录包含非法字符: '$path'\n" if $path !~ m{^/[A-Za-z0-9._/-]+$};
+    die "存储目录不能包含 '..': '$path'\n" if $path =~ m{(^|/)\.\.(/|$)};
+
+    $path =~ s{/+}{/}g;
+    $path =~ s{/$}{} if length($path) > 1;
+    die "存储目录不能是根目录 '/'\n" if $path eq '/';
+
+    if (defined($target) && length($target)) {
+        die "存储目录 '$path' 必须位于挂载目录 '$target' 内（或留空跟随挂载目录）\n"
+            if $path ne $target && index($path, "$target/") != 0;
+        return '' if $path eq $target;
+    }
+    return $path;
 }
 
 # ---------------------------------------------------------------------------
@@ -103,15 +131,35 @@ sub truthy_bool {
     return 0;
 }
 
+sub norm_is_mountpoint {
+    my ($v) = @_;
+    return '' if !defined $v;
+    $v = "$v";
+    return '' if !length($v);
+    return '1' if $v eq '1' || lc($v) eq 'yes' || lc($v) eq 'true' || lc($v) eq 'on';
+    return '0' if $v eq '0' || lc($v) eq 'no' || lc($v) eq 'false' || lc($v) eq 'off';
+    return $v;
+}
+
 sub desired_scfg {
     my ($def) = @_;
 
+    my $target = $def->{target};
+    my $spath =
+        (defined($def->{storage_path}) && length($def->{storage_path}))
+        ? $def->{storage_path}
+        : $target;
+    # PVE's dir plugin accepts a path in is_mountpoint: a boolean 1 checks the
+    # storage path itself, while a path string checks that mount point.  When
+    # the storage lives in a subdirectory below the mount target, gate it on
+    # the mount target so it still goes offline when the NAS is not mounted.
+    my $is_mp = ($spath eq $target) ? 1 : $target;
     return {
         type               => 'dir',
-        path               => $def->{target},
+        path               => $spath,
         content            => check_content($def->{storage_content} // $DEFAULT_CONTENT),
         shared             => $def->{storage_shared} ? 1 : 0,
-        'is_mountpoint'    => 1,
+        'is_mountpoint'    => $is_mp,
         'create-base-path' => 1,
         'create-subdirs'   => 1,
     };
@@ -126,7 +174,7 @@ sub same_scfg {
         if (join(',', content_list($have->{content})) ne join(',', content_list($want->{content})));
     return 0 if (($have->{shared} ? 1 : 0) != ($want->{shared} ? 1 : 0));
     return 0
-        if (truthy_bool($have->{is_mountpoint}) != truthy_bool($want->{is_mountpoint}));
+        if norm_is_mountpoint($have->{is_mountpoint}) ne norm_is_mountpoint($want->{is_mountpoint});
     return 1;
 }
 
@@ -216,16 +264,17 @@ sub sync {
     my $old_sid = $old_on ? storage_id_for($mount_id, $old_def) : undef;
     my $new_sid = $new_on ? storage_id_for($mount_id, $new_def) : undef;
 
+    my $old_path = $old_on ? desired_scfg($old_def)->{path} : undef;
     my $res = {};
     if ($new_on) {
-        my $expect_old = ($old_on && $old_sid eq $new_sid) ? $old_def->{target} : undef;
+        my $expect_old = ($old_on && $old_sid eq $new_sid) ? $old_path : undef;
         my $r = upsert_storage($new_sid, $new_def, $expect_old);
         $res->{storage} = $new_sid;
         $res->{created} = 1 if $r->{created};
         $res->{updated} = 1 if $r->{updated};
     }
     if ($old_on && (!$new_on || $old_sid ne $new_sid)) {
-        my $r = remove_storage($old_sid, $old_def->{target});
+        my $r = remove_storage($old_sid, $old_path);
         $res->{removed} = $old_sid if $r->{removed};
         $res->{warning} = "PVE 存储 '$old_sid' 已被手动修改，未自动删除" if $r->{skipped};
     }
