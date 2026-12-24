@@ -219,6 +219,10 @@ M1–M5 已在测试机（PVE 9.2.2，perl 5.40.1，单节点 `pve`）用真实 
   - `pve-nas set nvr` 对 `/export/nvr` + `vers=4.2` 自动探测：`/export/nvr` 失败后尝试 `/nvr` 成功，返回 `detected: {export: "/nvr", options: "vers=4.2,rw,soft,timeo=15,retrans=2"}` 和中文警告「已自动识别 NFS：导出 /nvr（NFS 4.2）」；`pve-nas list` 显示 `nvr nfs 11.11.11.9:/nvr /mnt/nvr mounted`，`/etc/fstab` 托管行更新为 `11.11.11.9:/nvr /mnt/nvr nfs vers=4.2,rw,soft,timeo=15,retrans=2,_netdev,nofail 0 0`
   - `pvesh create /nas/pve/test --type nfs --server 11.11.11.9 --export /export/nvr --options vers=4.2,...` 返回 `ok: 1`、`message: 连接成功，已自动识别 NFS：导出 /nvr（NFS 4.2）`、`detected` 字段，中文正常无乱码；网页编辑 `nvr` 点「测试连接」后状态栏显示中文提示并把导出路径自动更新为 `/nvr`
   - 存储内容复选框显示与 PVE 9.3 官方一致的「磁盘映像 / ISO 镜像 / 容器模板 / 备份 / 容器 / 配置片段 / 导入」；`storage_path` 自定义实测：临时挂载 `tmpstore`（target `/mnt/.pvenas-tmp`，storage_path `/mnt/.pvenas-tmp/pve`）在 `storage.cfg` 写入 `path /mnt/.pvenas-tmp/pve`、`is_mountpoint /mnt/.pvenas-tmp`，`pvesm status -storage tmpstore` 为 `active`；随后卸载、删除并清理临时目录，`storage.cfg`/`fstab` 无残留
+- **v1.1.4 实测（主 PVE 9.3.1，NAS 重启后失效挂载恢复，2026-12-24 15:36–15:42）**：
+  - NAS 重启后 `/mnt/nvr` 仍出现在 `/proc/mounts`（`11.11.11.9:/nvr nfs4`），但 `stat`/`ls` 返回 `Stale file handle`（errno 116）；CT 106（Docker，`mp0=/mnt/nas`、`mp1=/mnt/nvr`）启动报 `Script exited with status 116` / `Failed to run lxc.hook.pre-start for container "106"`，`pct status 106` 为 stopped
+  - 升级到 v1.1.4 后，15:41:47 `pve-nas-reconcile` 日志输出 `nvr: 检测到失效挂载，已重新挂载 /mnt/nvr`；随后 `stat -c %d /mnt/nvr` 正常返回，`pct start 106` 成功，`pct status 106` 为 `running`；`pvesm status` 显示 `nas` 存储 `active`
+  - 同一轮 `pvesh` 自检显示 `nas` 的 `storage_path=/mnt/nas/pve`、`storage.cfg` 写入 `path /mnt/nas/pve` 与 `is_mountpoint /mnt/nas`，存储正常 `active`
 - SMB：空密码 / 匿名挂载被 NAS 以 `mount error(13)` 拒绝（NAS 需要真实凭据，属预期），失败信息原样回显且不会卡在密码提示；填入真实凭据后挂载成功
 - LXC（CT 100）：`GET/POST/DELETE /lxc/100/mountpoints` 正确写入/删除 `/etc/pve/lxc/100.conf` 的 `mp0`，`RequiresMountsFor` drop-in 自动生成与清理，`pve-nas delete` 在容器引用时正确拒绝
 - `pve-nas-reconcile.timer` 每 15 秒执行，日志正常
