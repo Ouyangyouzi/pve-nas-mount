@@ -616,6 +616,21 @@ sub target_usage {
     return { size => int($f[1]), used => int($f[2]), avail => int($f[3]) };
 }
 
+# Check whether an already mounted target is still usable.  A NFS mount whose
+# server rebooted stays listed in /proc/mounts but returns ESTALE ("Stale file
+# handle") for every access; LXC then fails its pre-start hook with exit 116.
+# Overridden in unit tests.
+sub check_mount_health {
+    my ($target) = @_;
+
+    my ($rc, $out, $err) = run_cmd(8, 'stat', '-c', '%d', $target);
+    return { ok => 1 } if $rc == 0;
+    my $msg = join(' ', grep { length } ($err, $out));
+    $msg =~ s/\s+/ /g;
+    $msg =~ s/^\s+|\s+$//g;
+    return { ok => 0, error => $msg || "exit $rc" };
+}
+
 # containers referencing a host path as bind mount
 # all LXC config files: /etc/pve/lxc/<vmid>.conf and /etc/pve/nodes/<node>/lxc/<vmid>.conf
 sub lxc_config_files {
@@ -962,6 +977,44 @@ sub ensure_target_dir {
     die "无法创建挂载目录 $target\n" if !-d $target;
 }
 
+# Unmount a stale/unresponsive managed mount and mount it again from fstab.
+# Returns { ok => 1, changed => 1, message => ... } or { ok => 0, error => ... }.
+sub recover_stale_mount {
+    my ($id, $def, $cfg) = @_;
+
+    my $target = $def->{target};
+    my $mounted = mounted_targets();
+    my $cur = $mounted->{$target};
+    return { ok => 0, error => "目标 $target 未处于挂载状态" } if !$cur;
+    my $want = source_string($def);
+    if (($cur->{source} // '') ne $want) {
+        return { ok => 0, error => "目标 $target 当前挂载的是 $cur->{source}，不是插件管理的 $want" };
+    }
+
+    my ($rc, $out, $err) = run_cmd(20, 'umount', $target);
+    if ($rc != 0) {
+        my ($lrc, $lout, $lerr) = run_cmd(20, 'umount', '-l', $target);
+        if ($lrc != 0) {
+            my $msg = $lerr || $lout || $err || $out || "exit $rc";
+            $msg =~ s/\s+/ /g;
+            return { ok => 0, error => "无法卸载失效挂载 $target: $msg" };
+        }
+    }
+    my $after = mounted_targets();
+    if ($after->{$target}) {
+        return { ok => 0, error => "失效挂载 $target 仍未卸载" };
+    }
+
+    apply_credentials($cfg) if ref($cfg) eq 'HASH' && ref($cfg->{mounts}) eq 'HASH';
+    my ($mrc, $mout, $merr) = run_cmd(90, 'mount', $target);
+    if ($mrc != 0) {
+        my $msg = $merr || $mout || "exit $mrc";
+        $msg =~ s/\s+/ /g;
+        return { ok => 0, error => $msg };
+    }
+    return { ok => 1, changed => 1, message => "检测到失效挂载，已重新挂载 $target" };
+}
+
 sub mount_mount {
     my ($id, $cfg) = @_;
 
@@ -977,9 +1030,24 @@ sub mount_mount {
     my $mounted = mounted_targets();
     my $want = source_string($def);
     if (my $cur = $mounted->{$target}) {
-        if ($cur->{source} eq $want) {
-            clear_mount_state($id);
-            return { id => $id, mounted => 1, changed => 0 };
+        if (($cur->{source} // '') eq $want) {
+            my $health = check_mount_health($target);
+            if ($health->{ok}) {
+                clear_mount_state($id);
+                return { id => $id, mounted => 1, changed => 0 };
+            }
+            my $rec = recover_stale_mount($id, $def, $cfg);
+            if ($rec->{ok}) {
+                clear_mount_state($id);
+                return {
+                    id        => $id,
+                    mounted   => 1,
+                    changed   => 1,
+                    recovered => 1,
+                    message   => $rec->{message},
+                };
+            }
+            die "挂载 $target 已失效（$health->{error}），自动重新挂载失败: $rec->{error}\n";
         }
         die "目标 $target 当前挂载的是 $cur->{source}，与配置的 $want 不一致，请先卸载\n";
     }
@@ -1373,6 +1441,43 @@ sub reconcile {
         my $st = $state->{$id} ||= {};
 
         if ($mounted->{$target}) {
+            my $cur = $mounted->{$target};
+            my $want = source_string($def);
+            if (($cur->{source} // '') eq $want) {
+                my $health = check_mount_health($target);
+                if (!$health->{ok}) {
+                    my $now = now();
+                    next if $st->{next} && $now < $st->{next};
+                    my $rec = recover_stale_mount($id, $def, $cfg);
+                    if ($rec->{ok}) {
+                        delete $state->{$id};
+                        $state_changed = 1;
+                        push @log, "$id: $rec->{message}";
+                        next;
+                    }
+                    my $msg = $rec->{error} || '重新挂载失败';
+                    $msg =~ s/\s+/ /g;
+                    $st->{attempts} = ($st->{attempts} // 0) + 1;
+                    $st->{last_try} = $now;
+                    $st->{last_error} = $msg;
+                    my $interval = int($retry->{interval} // 30);
+                    $interval = 5 if $interval < 5;
+                    my $delay = $interval * (2**($st->{attempts} - 1));
+                    $delay = $MAX_RETRY_DELAY if $delay > $MAX_RETRY_DELAY;
+                    $st->{next} = $now + $delay;
+                    my $max = int($retry->{max} // 0);
+                    if ($max > 0 && $st->{attempts} >= $max) {
+                        $st->{gaveup} = 1;
+                        push @log,
+                            "$id: mount $target failed ($msg); giving up after $st->{attempts} attempts";
+                    } else {
+                        push @log,
+                            "$id: mount $target failed ($msg); attempt $st->{attempts}, next retry in ${delay}s";
+                    }
+                    $state_changed = 1;
+                    next;
+                }
+            }
             if (keys %$st) {
                 delete $state->{$id};
                 $state_changed = 1;

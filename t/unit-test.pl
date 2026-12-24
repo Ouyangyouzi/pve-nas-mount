@@ -33,6 +33,7 @@ my %MOUNTS;     # target => source (fake /proc/mounts)
 my $MOUNT_FAIL; # target => error string, makes `mount` fail
 my %NFS_PROBE;  # "vers export" => probe result; default { ok => 1 }
 my @NFS_PROBE_CALLS;
+my %MOUNT_HEALTH; # target => 0 simulates a stale mount; default healthy
 
 # ---- fake environment -----------------------------------------------------
 
@@ -122,6 +123,12 @@ $PVE::Tools::RUN_HOOK = sub {
         my $k = "$vers $export";
         push @NFS_PROBE_CALLS, $k;
         return exists $NFS_PROBE{$k} ? { %{ $NFS_PROBE{$k} } } : { ok => 1 };
+    };
+    *PVE::NasMount::check_mount_health = sub {
+        my ($target) = @_;
+        return { ok => 0, error => 'Stale file handle' }
+            if exists $MOUNT_HEALTH{$target} && !$MOUNT_HEALTH{$target};
+        return { ok => 1 };
     };
 }
 
@@ -915,6 +922,69 @@ for my $id (qw(nvr-auto nfs-ord nfs-v3 heal)) {
     eval { PVE::NasMount::unmount_mount($id) };
     eval { PVE::NasMount::delete_mount($id) };
 }
+
+# ---- stale mounted filesystem recovery (ESTALE after NAS reboot) -----------
+%MOUNT_HEALTH = ();
+my $srec = PVE::NasMount::update_mount(
+    'stale',
+    {
+        type    => 'nfs',
+        server  => '11.11.11.9',
+        export  => '/stale',
+        target  => '/mnt/stale',
+        options => 'vers=4.2,rw,soft,timeo=15,retrans=2',
+    },
+);
+is($MOUNTS{'/mnt/stale'}, '11.11.11.9:/stale', 'stale: fixture mounted');
+$MOUNT_HEALTH{'/mnt/stale'} = 0;
+my $sc0 = scalar(@PVE::Tools::CALLS);
+my $mm = eval { PVE::NasMount::mount_mount('stale') };
+is($@, '', 'stale: mount_mount does not die');
+ok($mm && $mm->{recovered}, 'stale: mount_mount recovers stale mount');
+is($mm->{mounted}, 1, 'stale: mount_mount reports mounted');
+like($mm->{message}, qr/失效挂载.*重新挂载/, 'stale: recovery message explains the action');
+my $scalls = calls_since($sc0);
+ok(called_with($scalls, qr{^umount /mnt/stale$}), 'stale: unmounted the stale mount');
+ok(called_with($scalls, qr{^mount /mnt/stale$}), 'stale: mounted it again');
+is($MOUNTS{'/mnt/stale'}, '11.11.11.9:/stale', 'stale: mounted source restored');
+
+# reconcile timer repairs stale mounts on its own
+$MOUNT_HEALTH{'/mnt/stale'} = 0;
+my $slog = PVE::NasMount::reconcile();
+is(scalar(@$slog), 1, 'stale reconcile: one log line');
+like(
+    $slog->[0],
+    qr{^stale: 检测到失效挂载，已重新挂载 /mnt/stale},
+    'stale reconcile: recovery logged',
+);
+is($MOUNTS{'/mnt/stale'}, '11.11.11.9:/stale', 'stale reconcile: mount restored');
+delete $MOUNT_HEALTH{'/mnt/stale'};
+$slog = PVE::NasMount::reconcile();
+is(scalar(@$slog), 0, 'stale reconcile: healthy mount is left alone');
+
+# recovery failure is recorded with backoff and retried later
+$MOUNT_HEALTH{'/mnt/stale'} = 0;
+$MOUNT_FAIL = { '/mnt/stale' => 'mount: Connection timed out' };
+$slog = PVE::NasMount::reconcile();
+is(scalar(@$slog), 1, 'stale failure: logged');
+like(
+    $slog->[0],
+    qr{^stale: mount /mnt/stale failed .*attempt 1, next retry in 30s},
+    'stale failure: backoff recorded',
+);
+$slog = PVE::NasMount::reconcile();
+is(scalar(@$slog), 0, 'stale failure: respects backoff');
+$MOUNT_FAIL = undef;
+delete $MOUNT_HEALTH{'/mnt/stale'};
+$PVE::Tools::FILES{$STATE} = JSON->new->encode(
+    { stale => { attempts => 1, next => 0, last_error => 'x' } },
+);
+$slog = PVE::NasMount::reconcile();
+is(scalar(@$slog), 1, 'stale failure: normal retry runs after backoff');
+like($slog->[0], qr{^stale: mounted /mnt/stale}, 'stale failure: mounted on next pass');
+eval { PVE::NasMount::unmount_mount('stale') };
+eval { PVE::NasMount::delete_mount('stale') };
+%MOUNT_HEALTH = ();
 
 
 # ===========================================================================
