@@ -307,7 +307,8 @@ sub normalize_mount {
     if ($type eq 'nfs') {
         $n{export} = check_export($cand->{export} // $old->{export} // '');
         my $opts = $cand->{options};
-        $opts = defined($opts) ? $opts : (($old->{type} // '') eq 'nfs' ? ($old->{options} // '') : $DEFAULT_NFS_OPTIONS);
+        $opts = (($old->{type} // '') eq 'nfs') ? ($old->{options} // '') : undef if !defined($opts);
+        $opts = $DEFAULT_NFS_OPTIONS if !defined($opts) || !length($opts);
         $n{options} = check_options($opts);
     } else {
         $n{share} = check_share($cand->{share} // $old->{share} // '');
@@ -319,7 +320,8 @@ sub normalize_mount {
         $pw = $old->{password} if !defined($pw) || !length($pw);
         $n{password} = check_cred_value('密码', $pw) if defined($pw);
         my $opts = $cand->{options};
-        $opts = defined($opts) ? $opts : (($old->{type} // '') eq 'cifs' ? ($old->{options} // '') : $DEFAULT_CIFS_OPTIONS);
+        $opts = (($old->{type} // '') eq 'cifs') ? ($old->{options} // '') : undef if !defined($opts);
+        $opts = $DEFAULT_CIFS_OPTIONS if !defined($opts) || !length($opts);
         $n{options} = check_options($opts);
     }
 

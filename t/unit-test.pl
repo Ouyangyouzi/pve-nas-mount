@@ -130,6 +130,8 @@ my $def = PVE::NasMount::normalize_mount('n1', {
 });
 is($def->{type}, 'nfs', 'normalize: type kept');
 is($def->{options}, 'vers=4.2,rw,soft,timeo=15,retrans=2', 'normalize: default NFS options applied');
+is(PVE::NasMount::normalize_mount('n2', { type => 'nfs', server => '11.11.11.9', export => '/nvr', target => '/mnt/n2', options => '' })->{options},
+    'vers=4.2,rw,soft,timeo=15,retrans=2', 'normalize: empty NFS options fall back to safe defaults (soft)');
 is($def->{enabled}, 1, 'normalize: enabled defaults to 1');
 is($def->{netdev}, 1,  'normalize: netdev defaults to 1');
 is($def->{nofail}, 1,  'normalize: nofail defaults to 1');
@@ -161,6 +163,8 @@ my $cdef = PVE::NasMount::normalize_mount('smb1', {
 });
 is($cdef->{share}, 'docs', 'normalize cifs: share');
 is($cdef->{options}, 'vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft', 'normalize cifs: default options');
+is(PVE::NasMount::normalize_mount('smb2', { type => 'cifs', server => '11.11.11.9', share => 'docs', target => '/mnt/docs', username => 'alice', password => 'x', options => '' })->{options},
+    'vers=3.1.1,iocharset=utf8,file_mode=0777,dir_mode=0777,soft', 'normalize cifs: empty options fall back to safe defaults (soft)');
 ok(!eval { PVE::NasMount::normalize_mount('smb1', { type => 'cifs', server => 'h', share => 'a b', target => '/mnt/a' }); },
     'reject: SMB share with space');
 
