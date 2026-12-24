@@ -174,13 +174,15 @@ fi
 echo "Installing $DEB ..."
 if command -v apt-get >/dev/null 2>&1; then
     if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "$DEB"; then
-        echo "First attempt failed, fixing package dependencies and retrying ..." >&2
+        echo "First attempt failed, refreshing package lists, fixing dependencies and retrying ..." >&2
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
         DEBIAN_FRONTEND=noninteractive apt-get -f install -y || true
         DEBIAN_FRONTEND=noninteractive apt-get install -y "$DEB"
     fi
 else
     if ! dpkg -i "$DEB"; then
         echo "dpkg -i failed, trying to fix dependencies ..." >&2
+        apt-get update -qq || true
         apt-get -f install -y
         dpkg -i "$DEB"
     fi
